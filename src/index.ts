@@ -8,7 +8,27 @@
  * Uses curl subprocess to work around macOS Local Network permission issues.
  */
 import { Plugin } from "@opencode/plugin";
+import { appendFileSync, mkdirSync } from "fs";
+import { homedir } from "os";
+import { dirname, join } from "path";
 import { transcribe, synthesize, listVoices, healthCheck } from "./clients-curl.js";
+
+const LOG_FILE = process.env.KNET_LOG_FILE || join(homedir(), ".local", "state", "opencode", "voice", "voice.log");
+
+function log(event: string, data: Record<string, unknown> = {}, level: "info" | "warn" | "error" = "info") {
+  try {
+    mkdirSync(dirname(LOG_FILE), { recursive: true });
+    appendFileSync(
+      LOG_FILE,
+      JSON.stringify({ ts: new Date().toISOString(), level, event, pid: process.pid, component: "server", ...data }) + "\n",
+    );
+  } catch {}
+}
+
+function clip(text: unknown, max = 300): string {
+  const s = String(text ?? "");
+  return s.length > max ? `${s.slice(0, max)}…[${s.length}]` : s;
+}
 
 const MIME_BY_FORMAT: Record<string, string> = {
   mp3: "audio/mpeg",
@@ -22,6 +42,7 @@ export default Plugin.define({
   async setup(ctx) {
     // Check service health on load
     const health = await healthCheck();
+    log("server.setup", { health, logFile: LOG_FILE }, health.stt && health.tts ? "info" : "warn");
     if (!health.stt || !health.tts) {
       console.warn(`[knet.voice] Service health: STT=${health.stt ? "up" : "DOWN"}, TTS=${health.tts ? "up" : "DOWN"}`);
     }
@@ -59,12 +80,19 @@ export default Plugin.define({
             format?: string;
             language?: string;
           };
+          const started = Date.now();
           const audioBuffer = Buffer.from(audio, "base64");
-          const result = await transcribe(audioBuffer, { language, format });
-
-          return {
-            content: [{ type: "text", text: result.text }],
-          };
+          log("tool.voice_transcribe.start", { bytes: audioBuffer.length, format: format || "wav", language: language || null });
+          try {
+            const result = await transcribe(audioBuffer, { language, format });
+            log("tool.voice_transcribe.done", { ms: Date.now() - started, chars: result.text.length, text: clip(result.text, 500) });
+            return {
+              content: [{ type: "text", text: result.text }],
+            };
+          } catch (err: any) {
+            log("tool.voice_transcribe.error", { ms: Date.now() - started, error: String(err?.message || err) }, "error");
+            throw err;
+          }
         },
       });
     });
@@ -109,20 +137,28 @@ export default Plugin.define({
             speed?: number;
             format?: "mp3" | "opus" | "wav" | "flac";
           };
-          const audioBuffer = await synthesize(text, { voice, speed, format });
-          const mime = MIME_BY_FORMAT[format || "mp3"] || "audio/mpeg";
-          const ext = format || "mp3";
+          const started = Date.now();
+          log("tool.voice_speak.start", { chars: text.length, voice: voice || "af_heart", speed: speed ?? 1.0, format: format || "mp3" });
+          try {
+            const audioBuffer = await synthesize(text, { voice, speed, format });
+            const mime = MIME_BY_FORMAT[format || "mp3"] || "audio/mpeg";
+            const ext = format || "mp3";
+            log("tool.voice_speak.done", { ms: Date.now() - started, bytes: audioBuffer.length, format: ext });
 
-          return {
-            content: [
-              {
-                type: "file",
-                uri: `data:${mime};base64,${audioBuffer.toString("base64")}`,
-                mime,
-                name: `speech.${ext}`,
-              },
-            ],
-          };
+            return {
+              content: [
+                {
+                  type: "file",
+                  uri: `data:${mime};base64,${audioBuffer.toString("base64")}`,
+                  mime,
+                  name: `speech.${ext}`,
+                },
+              ],
+            };
+          } catch (err: any) {
+            log("tool.voice_speak.error", { ms: Date.now() - started, error: String(err?.message || err) }, "error");
+            throw err;
+          }
         },
       });
     });
@@ -138,15 +174,22 @@ export default Plugin.define({
           additionalProperties: false,
         },
         execute: async () => {
-          const voices = await listVoices();
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Available voices:\n${voices.map((v) => `- ${v}`).join("\n")}`,
-              },
-            ],
-          };
+          const started = Date.now();
+          try {
+            const voices = await listVoices();
+            log("tool.voice_list_voices.done", { ms: Date.now() - started, count: voices.length });
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Available voices:\n${voices.map((v) => `- ${v}`).join("\n")}`,
+                },
+              ],
+            };
+          } catch (err: any) {
+            log("tool.voice_list_voices.error", { ms: Date.now() - started, error: String(err?.message || err) }, "error");
+            throw err;
+          }
         },
       });
     });
@@ -158,6 +201,7 @@ export default Plugin.define({
         description: "Check STT/TTS service health",
         execute: async ({ sessionID, delivery }) => {
           const health = await healthCheck();
+          log("command.voice_health", { sessionID, health }, health.stt && health.tts ? "info" : "warn");
           const status = `STT: ${health.stt ? "✓ up" : "✗ down"}\nTTS: ${health.tts ? "✓ up" : "✗ down"}`;
 
           await ctx.session.prompt({

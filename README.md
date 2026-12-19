@@ -157,6 +157,31 @@ View plugin logs:
 opencode logs | grep knet.voice
 ```
 
+### Structured debug log
+
+The TUI plugin and server plugin append JSONL events to
+`~/.local/state/opencode/voice/voice.log` (rotated to `.1` at 2 MiB):
+
+```bash
+tail -f ~/.local/state/opencode/voice/voice.log
+# e.g. inspect barge-in decisions and levels
+grep '"event":"barge\.' ~/.local/state/opencode/voice/voice.log
+```
+
+Events cover mode on/off, AEC helper startup and exit, idle VAD speech
+levels (`peakRms`, `totalMs`), STT/TTS timing, playback start/end with echo
+floor and peak RMS, barge transcripts and how each was classified
+(`echo_ignored`, `continue`, `repeat`, `stop_only`, `single_word_resume`,
+`new_request`), fragments, form questions/answers, streaming turns, manual
+push-to-talk, and server tool calls.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `KNET_LOG_FILE` | `~/.local/state/opencode/voice/voice.log` | Log path |
+| `KNET_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
+| `KNET_LOG_MAX_BYTES` | `2097152` | Rotate to `<file>.1` above this size |
+| `KNET_LOG_CONSOLE` | unset | Set to `1` to also `console.warn` each event |
+
 ## Available Voices
 
 Top voices from Kokoro TTS:

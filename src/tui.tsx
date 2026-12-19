@@ -10,9 +10,9 @@
 import { Plugin } from "@opencode/plugin/tui";
 import { createSignal } from "solid-js";
 import { execFile, spawn } from "child_process";
-import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 
 const STT_URL = process.env.KNET_STT_URL || "http://127.0.0.1:8088";
 const TTS_URL = process.env.KNET_TTS_URL || "http://127.0.0.1:8880";
@@ -67,6 +67,44 @@ function cueSoundPath(): string | null {
   return null;
 }
 
+// ---- structured debug log (JSONL) -----------------------------------------
+// Default: ~/.local/state/opencode/voice/voice.log
+// Override with KNET_LOG_FILE. Level: KNET_LOG_LEVEL=debug|info|warn|error
+// (default info). The file is rotated to .1 once it exceeds KNET_LOG_MAX_BYTES
+// (default 2 MiB). Logging never throws into the voice path.
+const LOG_FILE = process.env.KNET_LOG_FILE || join(homedir(), ".local", "state", "opencode", "voice", "voice.log");
+const LOG_LEVELS: Record<string, number> = { debug: 10, info: 20, warn: 30, error: 40 };
+const LOG_LEVEL = (process.env.KNET_LOG_LEVEL || "info").toLowerCase();
+const LOG_MAX_BYTES = Number(process.env.KNET_LOG_MAX_BYTES) || 2 * 1024 * 1024;
+const LOG_CONSOLE = process.env.KNET_LOG_CONSOLE === "1";
+let logDirReady = false;
+let logWriteCount = 0;
+
+function log(event: string, data: Record<string, unknown> = {}, level: "debug" | "info" | "warn" | "error" = "info") {
+  const min = LOG_LEVELS[LOG_LEVEL] ?? LOG_LEVELS.info;
+  if ((LOG_LEVELS[level] ?? LOG_LEVELS.info) < min) return;
+  try {
+    if (!logDirReady) {
+      mkdirSync(dirname(LOG_FILE), { recursive: true });
+      logDirReady = true;
+    }
+    logWriteCount++;
+    if (logWriteCount === 1 || logWriteCount % 100 === 0) {
+      try {
+        if (statSync(LOG_FILE).size > LOG_MAX_BYTES) renameSync(LOG_FILE, `${LOG_FILE}.1`);
+      } catch {}
+    }
+    const entry = { ts: new Date().toISOString(), level, event, pid: process.pid, ...data };
+    appendFileSync(LOG_FILE, JSON.stringify(entry) + "\n");
+    if (LOG_CONSOLE) console.warn(`[knet.voice] ${event}`, data);
+  } catch {}
+}
+
+function clip(text: unknown, max = 300): string {
+  const s = String(text ?? "");
+  return s.length > max ? `${s.slice(0, max)}…[${s.length}]` : s;
+}
+
 type TurnStream = {
   sessionID: string;
   epoch: number;
@@ -104,6 +142,8 @@ type ActivePlay = {
   purpose: "answer" | "question";
   text: string;
   echoFloor: number;
+  peakRms: number;
+  triggerRms: number;
   above: number;
   ring: Buffer[];
   utter: Buffer[];
@@ -132,7 +172,10 @@ function runCommand(cmd: string, args: string[], timeout = 60000): Promise<void>
 }
 
 function ensureAecHelperBinary(): Promise<string> {
-  if (process.env.KNET_AEC_HELPER) return Promise.resolve(process.env.KNET_AEC_HELPER);
+  if (process.env.KNET_AEC_HELPER) {
+    log("aec_helper.binary", { path: process.env.KNET_AEC_HELPER, mode: "env" }, "debug");
+    return Promise.resolve(process.env.KNET_AEC_HELPER);
+  }
   if (helperBuildPromise) return helperBuildPromise;
   helperBuildPromise = (async () => {
     const bin = join(homedir(), ".cache", "opencode", "voice-helper", "aec-helper");
@@ -141,16 +184,21 @@ function ensureAecHelperBinary(): Promise<string> {
     try {
       if (existsSync(src) && statSync(src).mtimeMs > statSync(bin).mtimeMs) needsBuild = true;
     } catch {}
+    log("aec_helper.binary_check", { src, bin, needsBuild });
     if (needsBuild) {
       if (!existsSync(src)) throw new Error("aec-helper.swift not found");
       mkdirSync(join(homedir(), ".cache", "opencode", "voice-helper"), { recursive: true });
       const tmp = `${bin}.${process.pid}.tmp`;
+      const started = Date.now();
+      log("aec_helper.build_start", { src });
       await runCommand("swiftc", ["-O", src, "-o", tmp], 90000);
       renameSync(tmp, bin);
+      log("aec_helper.build_done", { ms: Date.now() - started });
     }
     return bin;
   })().catch((err) => {
     helperBuildPromise = null;
+    log("aec_helper.build_error", { error: String(err?.message || err) }, "error");
     throw err;
   });
   return helperBuildPromise;
@@ -390,6 +438,18 @@ export default Plugin.define({
   setup(context) {
     let recording: ActiveRecording | null = null;
 
+    log("plugin.setup", {
+      logFile: LOG_FILE,
+      logLevel: LOG_LEVEL,
+      sttUrl: STT_URL,
+      ttsUrl: TTS_URL,
+      streamSpeech: STREAM_SPEECH,
+      vad: { speechRms: SPEECH_RMS, speechEndRms: SPEECH_END_RMS, startFrames: SPEECH_START_FRAMES, stopSec: VAD_STOP, maxSec: MAX_UTTERANCE_SEC },
+      barge: { inRms: BARGE_IN_RMS, endRms: BARGE_END_RMS, frames: BARGE_FRAMES, skipMs: BARGE_SKIP_MS, minWords: BARGE_MIN_WORDS, echoFactor: BARGE_ECHO_FACTOR },
+      cue: { afterMs: CUE_AFTER_MS, everyMs: CUE_EVERY_MS, max: CUE_MAX },
+      fragmentWaitMs: FRAGMENT_WAIT_MS,
+    });
+
     // Prebuild the echo-cancelling audio helper in the background.
     void ensureAecHelperBinary().catch(() => {});
 
@@ -419,9 +479,10 @@ export default Plugin.define({
       above: number;
       silentMs: number;
       totalMs: number;
-    } = { phase: "quiet", ring: [], frames: [], above: 0, silentMs: 0, totalMs: 0 };
+      peakRms: number;
+    } = { phase: "quiet", ring: [], frames: [], above: 0, silentMs: 0, totalMs: 0, peakRms: 0 };
     const resetIdleVad = () => {
-      idleVad = { phase: "quiet", ring: [], frames: [], above: 0, silentMs: 0, totalMs: 0 };
+      idleVad = { phase: "quiet", ring: [], frames: [], above: 0, silentMs: 0, totalMs: 0, peakRms: 0 };
     };
     const stopIdleListening = () => {
       listenGate = null;
@@ -451,11 +512,14 @@ export default Plugin.define({
         cueTimer = null;
         if (!mode || !awaiting || activePlay) return;
         const sound = cueSoundPath();
+        log("cue.blip", { index: cueCount + 1, sound }, "debug");
         if (sound) {
           try {
             const proc = spawn("afplay", ["-v", "0.25", sound], { stdio: "ignore" });
-            proc.once("error", () => {});
-          } catch {}
+            proc.once("error", (err) => log("cue.error", { error: err.message }, "debug"));
+          } catch (err: any) {
+            log("cue.error", { error: String(err?.message || err) }, "debug");
+          }
         }
         cueCount++;
         if (cueCount < CUE_MAX && awaiting && !activePlay) scheduleThinkingCue();
@@ -495,15 +559,18 @@ export default Plugin.define({
     const resumePausedPlayback = (play: ActivePlay, message?: string) => {
       if (!mode || activePlay !== play || play.phase !== "deciding") return;
       if (!helperProc || helperProc.exitCode !== null) {
+        log("play.resume_skipped", { reason: "helper_not_running", purpose: play.purpose }, "warn");
         resolveActivePlay(play, null);
         return;
       }
       try {
         helperProc.stdin?.write("resume\n");
       } catch {
+        log("play.resume_error", { purpose: play.purpose }, "error");
         resolveActivePlay(play, null);
         return;
       }
+      log("play.resume", { purpose: play.purpose, message: message || "Resuming…" });
       play.phase = "playing";
       play.startedAt = Date.now();
       play.above = 0;
@@ -523,7 +590,9 @@ export default Plugin.define({
       play.phase = "deciding";
       const pcm = Buffer.concat(play.utter);
       play.utter = [];
+      log("barge.capture_end", { pcmBytes: pcm.length, totalMs: play.totalMs, silentMs: play.silentMs });
       if (pcm.length < PCM_FRAME_BYTES) {
+        log("barge.drop_empty", {}, "debug");
         resumePausedPlayback(play, "Resuming…");
         return;
       }
@@ -535,6 +604,7 @@ export default Plugin.define({
         return;
       }
       void decideBarge(play, out).catch((err) => {
+        log("barge.decide_error", { error: String(err?.message || err) }, "error");
         context.ui.toast.show({
           message: `Voice error: ${err?.message || err}`,
           variant: "error",
@@ -548,6 +618,7 @@ export default Plugin.define({
       try {
         text = (await transcribeFile(file)).trim();
       } catch (err) {
+        log("barge.transcribe_error", { error: String((err as any)?.message || err) }, "error");
         context.ui.toast.show({
           message: `Transcription failed: ${err?.message || err}`,
           variant: "error",
@@ -556,18 +627,33 @@ export default Plugin.define({
         return;
       }
       if (!mode || activePlay !== play || play.phase !== "deciding") return;
+      log("barge.transcript", { purpose: play.purpose, text: clip(text, 500), chars: text.length });
       if (!text || noiseReason(text)) {
+        log("barge.noise_ignored", { reason: !text ? "empty" : noiseReason(text), text: clip(text) });
         resumePausedPlayback(play, "Resuming…");
         return;
       }
-      if (recentSpoken.some((spoken) => looksLikeEcho(text, spoken))) {
+      const echoed = recentSpoken.find((spoken) => looksLikeEcho(text, spoken));
+      if (echoed) {
         // Speaker bleed / own speech picked up by the mic — never an interruption.
-        if (play.purpose !== "question" || !pendingForm || !pickFormOption(text, pendingForm.fields[pendingForm.index])) {
+        const isQuestionAnswer =
+          play.purpose === "question" &&
+          pendingForm &&
+          pickFormOption(text, pendingForm.fields[pendingForm.index]);
+        if (!isQuestionAnswer) {
+          log("barge.echo_ignored", {
+            purpose: play.purpose,
+            text: clip(text),
+            spoken: clip(echoed),
+            echoFloor: +play.echoFloor.toFixed(4),
+            peakRms: +play.peakRms.toFixed(4),
+          }, "warn");
           resumePausedPlayback(play, "Resuming…");
           return;
         }
       }
       if (isStopListeningPhrase(text)) {
+        log("barge.stop_listening", { text: clip(text) });
         try {
           helperProc?.stdin?.write("stop\n");
         } catch {}
@@ -576,6 +662,7 @@ export default Plugin.define({
         return;
       }
       if (isContinuationPhrase(text)) {
+        log("barge.continue", { text: clip(text), purpose: play.purpose });
         resumePausedPlayback(
           play,
           `Continuing: ${text.length > 40 ? text.slice(0, 37) + "…" : text}`,
@@ -583,6 +670,7 @@ export default Plugin.define({
         return;
       }
       if (isRepeatPhrase(text)) {
+        log("barge.repeat", { text: clip(text), purpose: play.purpose });
         try {
           helperProc?.stdin?.write("stop\n");
         } catch {}
@@ -590,6 +678,7 @@ export default Plugin.define({
         return;
       }
       if (isStopOnlyPhrase(text)) {
+        log("barge.stop_only", { text: clip(text), purpose: play.purpose });
         try {
           helperProc?.stdin?.write("stop\n");
         } catch {}
@@ -599,6 +688,7 @@ export default Plugin.define({
       if (play.purpose === "question") {
         // Any spoken words while reading a question are the answer (single
         // numbers like "two" or an option's name included).
+        log("barge.question_answer", { text: clip(text) });
         try {
           helperProc?.stdin?.write("stop\n");
         } catch {}
@@ -607,10 +697,12 @@ export default Plugin.define({
       }
       // A cough / "mm" / single non-command word shouldn't cut the answer short.
       if (wordCount(text) < BARGE_MIN_WORDS) {
+        log("barge.single_word_resume", { text: clip(text), words: wordCount(text) });
         resumePausedPlayback(play, "Resuming…");
         return;
       }
       // A real new request: stop/discard the rest of the old audio.
+      log("barge.new_request", { text: clip(text, 500), words: wordCount(text) });
       try {
         helperProc?.stdin?.write("stop\n");
       } catch {}
@@ -628,6 +720,15 @@ export default Plugin.define({
       play.utter = play.ring.slice();
       play.totalMs = play.utter.length * PCM_FRAME_MS;
       play.silentMs = 0;
+      log("barge.trigger", {
+        purpose: play.purpose,
+        rms: +play.triggerRms.toFixed(4),
+        echoFloor: +play.echoFloor.toFixed(4),
+        threshold: +Math.max(BARGE_IN_RMS, play.echoFloor * BARGE_ECHO_FACTOR).toFixed(4),
+        peakRms: +play.peakRms.toFixed(4),
+        elapsedMs: Date.now() - play.startedAt,
+        chars: play.text.length,
+      });
       try {
         helperProc?.stdin?.write("pause\n");
       } catch {}
@@ -650,7 +751,8 @@ export default Plugin.define({
       if (idleVad.phase === "quiet") {
         idleVad.ring.push(Buffer.from(frame));
         if (idleVad.ring.length > IDLE_PREROLL_FRAMES) idleVad.ring.shift();
-        if (pcmFrameRms(frame) >= SPEECH_RMS) idleVad.above++;
+        const rms = pcmFrameRms(frame);
+        if (rms >= SPEECH_RMS) idleVad.above++;
         else idleVad.above = 0;
         if (idleVad.above >= SPEECH_START_FRAMES) {
           idleVad.phase = "speech";
@@ -658,24 +760,41 @@ export default Plugin.define({
           idleVad.ring = [];
           idleVad.silentMs = 0;
           idleVad.totalMs = idleVad.frames.length * PCM_FRAME_MS;
+          idleVad.peakRms = rms;
+          log("idle.speech_start", { rms: +rms.toFixed(4), threshold: SPEECH_RMS, frames: idleVad.above }, "debug");
         }
       } else {
         idleVad.frames.push(Buffer.from(frame));
         idleVad.totalMs += PCM_FRAME_MS;
-        if (pcmFrameRms(frame) < SPEECH_END_RMS) idleVad.silentMs += PCM_FRAME_MS;
+        const rms = pcmFrameRms(frame);
+        if (rms > idleVad.peakRms) idleVad.peakRms = rms;
+        if (rms < SPEECH_END_RMS) idleVad.silentMs += PCM_FRAME_MS;
         else idleVad.silentMs = 0;
         if (idleVad.silentMs >= VAD_STOP * 1000 || idleVad.totalMs >= MAX_UTTERANCE_SEC * 1000) {
           const pcm = Buffer.concat(idleVad.frames);
+          const peakRms = idleVad.peakRms;
+          const endTotalMs = idleVad.totalMs;
+          const endSilentMs = idleVad.silentMs;
+          const endReason = idleVad.silentMs >= VAD_STOP * 1000 ? "silence" : "max";
           resetIdleVad();
           listenGate = null;
+          log("idle.speech_end", {
+            pcmBytes: pcm.length,
+            totalMs: endTotalMs,
+            silentMs: endSilentMs,
+            peakRms: +peakRms.toFixed(4),
+            reason: endReason,
+          });
           const file = join(tmpdir(), `opencode-voice-live-${Date.now()}.wav`);
           try {
             writeWav16(file, pcm, 16000);
-          } catch {
+          } catch (err: any) {
+            log("idle.wav_error", { error: String(err?.message || err) }, "error");
             scheduleListen(sid, ep, 200);
             return;
           }
           void handleUtterance(sid, ep, file).catch((err) => {
+            log("idle.handle_error", { error: String(err?.message || err) }, "error");
             context.ui.toast.show({
               message: `Voice error: ${err?.message || err}`,
               variant: "error",
@@ -698,6 +817,7 @@ export default Plugin.define({
         play.ring.push(Buffer.from(frame));
         if (play.ring.length > BARGE_PREROLL_FRAMES) play.ring.shift();
         const rms = pcmFrameRms(frame);
+        if (rms > play.peakRms) play.peakRms = rms;
         // Slow envelope of the echo/noise floor so loud speaker bleed doesn't
         // look like speech; real barge-in jumps well above this floor.
         play.echoFloor = play.echoFloor + (rms - play.echoFloor) * 0.1;
@@ -705,7 +825,10 @@ export default Plugin.define({
         const threshold = Math.max(BARGE_IN_RMS, play.echoFloor * BARGE_ECHO_FACTOR);
         if (rms >= threshold) play.above++;
         else play.above = 0;
-        if (play.above >= BARGE_FRAMES) triggerBargeIn(play);
+        if (play.above >= BARGE_FRAMES) {
+          play.triggerRms = rms;
+          triggerBargeIn(play);
+        }
       } else if (play.phase === "barge") {
         play.utter.push(Buffer.from(frame));
         play.totalMs += PCM_FRAME_MS;
@@ -724,6 +847,7 @@ export default Plugin.define({
       helperStartPromise = null;
       helperOutCarry = Buffer.alloc(0);
       if (proc) {
+        log("helper.kill");
         try {
           proc.stdin?.write("quit\n");
         } catch {}
@@ -740,7 +864,9 @@ export default Plugin.define({
       helperStartPromise = (async () => {
         const bin = await ensureAecHelperBinary();
         if (!mode) throw new Error("voice mode is off");
+        const spawnStart = Date.now();
         const proc = spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
+        log("helper.spawn", { bin });
         helperProc = proc;
         helperOutCarry = Buffer.alloc(0);
         try {
@@ -753,6 +879,7 @@ export default Plugin.define({
           const timer = setTimeout(() => {
             if (!settled) {
               settled = true;
+              log("helper.start_timeout", { timeoutMs: 15000 }, "error");
               rejectReady(new Error("audio helper start timeout"));
             }
           }, 15000);
@@ -775,10 +902,13 @@ export default Plugin.define({
               if (line === "RUNNING" && !settled) {
                 settled = true;
                 clearTimeout(timer);
+                log("helper.ready", { startupMs: Date.now() - spawnStart });
                 resolveReady();
               } else if (line === "PLAY_DONE") {
+                log("helper.event", { line, activePlayPurpose: activePlay?.purpose ?? null }, "debug");
                 if (activePlay && activePlay.phase === "playing") resolveActivePlay(activePlay, null);
               } else if (line.startsWith("PLAY_ERROR") || line.startsWith("ERROR")) {
+                log("helper.event_error", { line }, "warn");
                 if (!settled) {
                   settled = true;
                   clearTimeout(timer);
@@ -786,6 +916,8 @@ export default Plugin.define({
                 } else {
                   failPlay(line);
                 }
+              } else if (line === "PLAY_START" || line === "PAUSED" || line === "RESUMED" || line === "STOPPED") {
+                log("helper.event", { line }, "debug");
               }
             }
           });
@@ -801,6 +933,7 @@ export default Plugin.define({
           });
 
           proc.once("error", (err) => {
+            log("helper.error", { error: err?.message || String(err) }, "error");
             if (!settled) {
               settled = true;
               clearTimeout(timer);
@@ -810,7 +943,8 @@ export default Plugin.define({
             }
           });
 
-          proc.once("close", () => {
+          proc.once("close", (code, signal) => {
+            log("helper.close", { code, signal, mode }, code === 0 ? "debug" : "warn");
             if (helperProc === proc) helperProc = null;
             if (!settled) {
               settled = true;
@@ -831,6 +965,7 @@ export default Plugin.define({
         return proc;
       } catch (err) {
         helperStartPromise = null;
+        log("helper.start_error", { error: String((err as any)?.message || err) }, "error");
         if (helperProc) {
           try {
             helperProc.kill("SIGTERM");
@@ -867,6 +1002,7 @@ export default Plugin.define({
 
     const disableMode = (silent = false) => {
       if (!mode) return;
+      log("mode.off", { silent, epoch });
       mode = false;
       epoch++;
       awaiting = null;
@@ -898,6 +1034,7 @@ export default Plugin.define({
 
     const startSoxVad = (sessionID: string, myEpoch: number) => {
       if (!mode || myEpoch !== epoch) return;
+      log("vad.sox_start", { sessionID, threshold: VAD_THRESHOLD, stopSec: VAD_STOP });
       const file = join(tmpdir(), `opencode-voice-live-${Date.now()}.wav`);
       const proc = spawn(
         "rec",
@@ -997,6 +1134,8 @@ export default Plugin.define({
     };
 
     const transcribeFile = async (file: string): Promise<string> => {
+      const started = Date.now();
+      log("stt.start", { file });
       try {
         const out = await curl([
           "-sS",
@@ -1011,7 +1150,12 @@ export default Plugin.define({
           "-F",
           `prompt=${STT_PROMPT}`,
         ]);
-        return String(JSON.parse(out.toString("utf-8")).text || "").trim();
+        const text = String(JSON.parse(out.toString("utf-8")).text || "").trim();
+        log("stt.done", { ms: Date.now() - started, chars: text.length, text: clip(text, 500), noise: noiseReason(text) });
+        return text;
+      } catch (err: any) {
+        log("stt.error", { ms: Date.now() - started, error: String(err?.message || err) }, "error");
+        throw err;
       } finally {
         try {
           unlinkSync(file);
@@ -1034,6 +1178,7 @@ export default Plugin.define({
       stopResponseTimer();
       responseTimer = setTimeout(() => {
         if (awaiting?.epoch === myEpoch) {
+          log("response.timeout", { sessionID, timeoutMs: RESPONSE_TIMEOUT_MS }, "warn");
           awaiting = null;
           stopThinkingCue();
           if (currentStream) {
@@ -1066,12 +1211,16 @@ export default Plugin.define({
       currentStream = stream;
 
       // Submit the transcript as a prompt.
+      const submitStarted = Date.now();
+      log("prompt.submit", { sessionID, chars: text.length, text: clip(text, 500) });
       try {
         await sendPrompt(context, sessionID, text);
+        log("prompt.submitted", { sessionID, ms: Date.now() - submitStarted });
         if (!mode || myEpoch !== epoch || currentStream !== stream) return;
         startThinkingCue();
         void runTurnStream(stream);
-      } catch (err) {
+      } catch (err: any) {
+        log("prompt.submit_error", { sessionID, ms: Date.now() - submitStarted, error: String(err?.message || err) }, "error");
         if (awaiting?.epoch === myEpoch) awaiting = null;
         stopResponseTimer();
         stopThinkingCue();
@@ -1085,6 +1234,7 @@ export default Plugin.define({
     };
 
     const runTurnStream = async (stream: TurnStream) => {
+      log("turn.stream_start", { sessionID: stream.sessionID, epoch: stream.epoch }, "debug");
       try {
         while (mode && stream.epoch === epoch && stream.mode === "speaking") {
           if (stream.queue.length === 0) {
@@ -1095,13 +1245,18 @@ export default Plugin.define({
             continue;
           }
           const chunk = stream.queue.shift()!;
+          log("turn.chunk", { chars: chunk.length, text: clip(chunk, 300), queued: stream.queue.length }, "debug");
           stopThinkingCue();
           let replay = true;
           while (replay && mode && stream.epoch === epoch && stream.mode === "speaking") {
             replay = false;
             const result = await speakTurnWithBargeIn(chunk, stream.epoch);
-            if (!mode || stream.epoch !== epoch) return;
+            if (!mode || stream.epoch !== epoch) {
+              log("turn.aborted", { sessionID: stream.sessionID, phase: "mode_off" }, "debug");
+              return;
+            }
             if (result.kind === "barge") {
+              log("turn.interrupted_new_prompt", { sessionID: stream.sessionID, queuedDropped: stream.queue.length });
               stream.mode = "silent";
               stream.queue = [];
               if (currentStream === stream) currentStream = null;
@@ -1113,6 +1268,7 @@ export default Plugin.define({
               continue;
             }
             if (result.kind === "stopped") {
+              log("turn.stopped", { sessionID: stream.sessionID, queuedDropped: stream.queue.length });
               stream.mode = "silent";
               stream.queue = [];
               if (currentStream === stream) currentStream = null;
@@ -1126,10 +1282,12 @@ export default Plugin.define({
         }
         if (!mode || stream.epoch !== epoch) return;
         if (stream.mode === "speaking") {
+          log("turn.stream_done", { sessionID: stream.sessionID });
           if (currentStream === stream) currentStream = null;
           scheduleListen(stream.sessionID, stream.epoch, POST_SPEECH_COOLDOWN_MS);
         }
-      } catch (err) {
+      } catch (err: any) {
+        log("turn.stream_error", { sessionID: stream.sessionID, error: String(err?.message || err) }, "error");
         if (currentStream === stream) currentStream = null;
         awaiting = null;
         stopResponseTimer();
@@ -1144,15 +1302,19 @@ export default Plugin.define({
 
     const dispatchFinalIdleText = async (sessionID: string, myEpoch: number, text: string) => {
       if (!mode || myEpoch !== epoch) return;
+      log("utterance.final", { text: clip(text, 500), chars: text.length });
       if (isStopListeningPhrase(text)) {
+        log("utterance.stop_listening", { text: clip(text) });
         disableMode();
         return;
       }
       if (isRepeatPhrase(text)) {
+        log("utterance.repeat", { text: clip(text) });
         await repeatLastResponse(sessionID, myEpoch);
         return;
       }
       if (isStopOnlyPhrase(text)) {
+        log("utterance.stop_only", { text: clip(text) });
         scheduleListen(sessionID, myEpoch, 150);
         return;
       }
@@ -1171,11 +1333,13 @@ export default Plugin.define({
         const result = await speakTurnWithBargeIn(speechText, myEpoch);
         if (!mode || myEpoch !== epoch) return;
         if (result.kind === "barge") {
+          log("speech.barge_new_prompt", { text: clip(result.text, 500) });
           await submitUtteranceText(sessionID, myEpoch, result.text);
           return;
         }
         if (result.kind === "repeat") {
           // "repeat": replay the same answer from the start.
+          log("speech.repeat", { chars: speechText.length });
           continue;
         }
         // completed / stopped: cooldown so speaker tail / reverb never bleeds into the next utterance.
@@ -1188,11 +1352,13 @@ export default Plugin.define({
       const last = await fetchLastAssistant(context, sessionID);
       if (!mode || myEpoch !== epoch) return;
       if (!last) {
+        log("repeat.nothing", { sessionID });
         context.ui.toast.show({ title: "Voice", message: "Nothing to repeat", variant: "info" });
         scheduleListen(sessionID, myEpoch, 200);
         return;
       }
       lastSpokenId = last.id;
+      log("repeat.speak", { sessionID, chars: last.text.length });
       await speakAndHandle(sessionID, myEpoch, last.text);
     };
 
@@ -1209,9 +1375,11 @@ export default Plugin.define({
       if (!mode || myEpoch !== epoch) return;
       if (!text || noiseReason(text)) {
         // Silence/noise/phantom only — keep listening.
+        log("utterance.dropped", { reason: !text ? "empty" : noiseReason(text), text: clip(text) });
         scheduleListen(sessionID, myEpoch, 150);
         return;
       }
+      log("utterance.heard", { text: clip(text, 500), chars: text.length, pendingForm: !!pendingForm });
 
       // A question form is waiting for an answer: interpret this as the answer.
       if (pendingForm && pendingForm.sessionID === sessionID && pendingForm.epoch === myEpoch) {
@@ -1233,20 +1401,31 @@ export default Plugin.define({
           Date.now() - fragment.at < 4 * fragment.wait
         ) {
           if (SHORT_ANSWER_RE.test(text) || CORRECTION_RE.test(text)) {
+            log("fragment.drop", { text: clip(text) }, "debug");
             clearFragment();
           } else {
             const gap = Date.now() - fragment.at;
+            const prevWaitMs = fragmentWaitMs;
             fragmentWaitMs = Math.min(3000, Math.max(1000, 0.7 * fragmentWaitMs + 0.3 * (gap + 500)));
-            text = `${fragment.text.replace(/[\s,.…-]+$/, "")} ${text}`;
+            const merged = `${fragment.text.replace(/[\s,.…-]+$/, "")} ${text}`;
+            log("fragment.merge", {
+              gapMs: gap,
+              prevWaitMs,
+              nextWaitMs: fragmentWaitMs,
+              text: clip(merged, 500),
+            });
+            text = merged;
             clearFragment();
           }
         } else {
+          log("fragment.expired", { text: clip(fragment.text) }, "debug");
           clearFragment();
         }
       }
 
       if (isUnfinished(text)) {
         const wait = fragmentWaitMs;
+        log("fragment.wait", { waitMs: wait, text: clip(text, 300) });
         fragment = { text, at: Date.now(), wait, sessionID, epoch: myEpoch };
         if (fragmentTimer) clearTimeout(fragmentTimer);
         fragmentTimer = setTimeout(() => {
@@ -1257,6 +1436,7 @@ export default Plugin.define({
           stopIdleListening();
           stopListening();
           void dispatchFinalIdleText(sessionID, myEpoch, f.text).catch((err) => {
+            log("fragment.handle_error", { error: String(err?.message || err) }, "error");
             context.ui.toast.show({
               message: `Voice error: ${err?.message || err}`,
               variant: "error",
@@ -1289,12 +1469,15 @@ export default Plugin.define({
 
       // Kokoro WAV is 24 kHz mono 16-bit — matches the AEC helper player format.
       const tempFile = join(tmpdir(), `opencode-tts-${Date.now()}.wav`);
+      const voice = process.env.KNET_VOICE || "af_heart";
       const body = JSON.stringify({
         model: "kokoro",
         input: text.slice(0, 5000),
-        voice: process.env.KNET_VOICE || "af_heart",
+        voice,
         response_format: "wav",
       });
+      const ttsStarted = Date.now();
+      log("tts.start", { purpose, chars: text.length, voice, text: clip(text, 300) });
 
       try {
         await curl(
@@ -1313,7 +1496,13 @@ export default Plugin.define({
           ],
           60000,
         );
-      } catch (err) {
+        let bytes = 0;
+        try {
+          bytes = statSync(tempFile).size;
+        } catch {}
+        log("tts.done", { purpose, ms: Date.now() - ttsStarted, bytes });
+      } catch (err: any) {
+        log("tts.error", { purpose, ms: Date.now() - ttsStarted, error: String(err?.message || err) }, "error");
         if (myEpoch === epoch) {
           context.ui.toast.show({
             message: `TTS failed: ${err?.message || err}`,
@@ -1335,6 +1524,7 @@ export default Plugin.define({
         proc = await ensureHelper();
       } catch (err: any) {
         // Fallback: plain playback without barge-in.
+        log("play.helper_fallback", { purpose, error: String(err?.message || err) }, "warn");
         context.ui.toast.show({
           message: `Echo-cancel helper unavailable (${err?.message || err}); playing without barge-in`,
           variant: "warning",
@@ -1373,8 +1563,10 @@ export default Plugin.define({
 
       return await new Promise<SpeakResult>((resolve) => {
         let settled = false;
+        const playStarted = Date.now();
         const timer = setTimeout(() => {
           if (!settled && activePlay?.file === tempFile) {
+            log("play.timeout", { purpose, elapsedMs: Date.now() - playStarted, phase: activePlay.phase }, "warn");
             try {
               helperProc?.stdin?.write("stop\n");
             } catch {}
@@ -1389,6 +1581,8 @@ export default Plugin.define({
           purpose,
           text,
           echoFloor: 0,
+          peakRms: 0,
+          triggerRms: 0,
           above: 0,
           ring: [],
           utter: [],
@@ -1398,10 +1592,19 @@ export default Plugin.define({
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            resolve(result ?? { kind: "completed" });
+            const final = result ?? { kind: "completed" };
+            log("play.end", {
+              purpose,
+              kind: final.kind,
+              elapsedMs: Date.now() - playStarted,
+              echoFloor: +entry.echoFloor.toFixed(4),
+              peakRms: +entry.peakRms.toFixed(4),
+            });
+            resolve(final);
           },
         };
         activePlay = entry;
+        log("play.start", { purpose, chars: text.length, ttsMs: Date.now() - ttsStarted, text: clip(text, 300) });
         try {
           proc.stdin?.write(`play ${tempFile}\n`);
         } catch {
@@ -1418,6 +1621,7 @@ export default Plugin.define({
 
       const sessionID = await ensureSessionID(context);
       if (!sessionID) {
+        log("mode.on_failed", { reason: "no_session" }, "warn");
         context.ui.toast.show({ message: "No active session", variant: "error" });
         return;
       }
@@ -1426,6 +1630,7 @@ export default Plugin.define({
       epoch++;
       const myEpoch = epoch;
       setModeOn(true);
+      log("mode.on", { sessionID, epoch: myEpoch });
 
       // Remember the latest assistant message so we never re-speak history.
       void fetchLastAssistant(context, sessionID).then((last) => {
@@ -1441,9 +1646,13 @@ export default Plugin.define({
       // Start the AEC helper (mic stream + playback + barge-in); idle VAD runs on its stream.
       void ensureHelper()
         .then(() => {
-          if (mode && myEpoch === epoch) scheduleListen(sessionID, myEpoch, 0);
+          if (mode && myEpoch === epoch) {
+            log("mode.listening", { sessionID, via: "aec-helper" });
+            scheduleListen(sessionID, myEpoch, 0);
+          }
         })
         .catch((err) => {
+          log("mode.helper_unavailable", { error: String(err?.message || err), fallback: "sox" }, "warn");
           console.warn(`[knet.voice] aec helper unavailable: ${err?.message || err}`);
           if (mode && myEpoch === epoch) startSoxVad(sessionID, myEpoch);
         });
@@ -1462,6 +1671,7 @@ export default Plugin.define({
           throw new Error("form.reply unavailable in this OpenCode version");
         }
       } catch (err: any) {
+        log("form.reply_error", { formID: form.id, error: String(err?.message || err) }, "error");
         context.ui.toast.show({
           title: "Voice",
           message: `Form reply failed: ${err?.message || err}`,
@@ -1470,6 +1680,7 @@ export default Plugin.define({
         scheduleListen(form.sessionID, form.epoch, 300);
         return;
       }
+      log("form.reply", { formID: form.id, sessionID: form.sessionID, answers: form.answers });
       pendingForm = null;
       const shown = Object.values(form.answers)
         .map((v) => (Array.isArray(v) ? v.join(", ") : String(v)))
@@ -1496,6 +1707,13 @@ export default Plugin.define({
         await replyPendingForm(form);
         return;
       }
+      log("form.ask", {
+        formID: form.id,
+        index: form.index,
+        fieldKey: field.key,
+        options: Array.isArray(field.options) ? field.options.length : 0,
+        speech: clip(speech, 500),
+      });
       stopIdleListening();
       while (mode && form.epoch === epoch && pendingForm === form) {
         const result = await speakTurnWithBargeIn(speech, form.epoch, "question");
@@ -1516,7 +1734,9 @@ export default Plugin.define({
     async function submitFormAnswerText(form: PendingForm, rawText: string) {
       if (!mode || form.epoch !== epoch || pendingForm !== form) return;
       const text = rawText.trim();
+      log("form.answer_text", { formID: form.id, index: form.index, text: clip(text, 500) });
       if (!text || noiseReason(text)) {
+        log("form.answer_noise", { formID: form.id, reason: !text ? "empty" : noiseReason(text) });
         scheduleListen(form.sessionID, form.epoch, 200);
         return;
       }
@@ -1552,6 +1772,7 @@ export default Plugin.define({
       if (value === undefined) {
         const hasOptions = Array.isArray(field.options) && field.options.length > 0;
         if (hasOptions && field.custom === false) {
+          log("form.answer_invalid", { formID: form.id, key, text: clip(text), options: field.options.length }, "warn");
           context.ui.toast.show({
             title: "Voice",
             message: "Please say one of the options",
@@ -1565,6 +1786,7 @@ export default Plugin.define({
         label = text;
       }
 
+      log("form.answer", { formID: form.id, key, label: clip(label, 200), matchedOption: !!opt, custom: value === text });
       form.answers[key] = value;
       context.ui.toast.show({
         title: "Voice",
@@ -1597,6 +1819,19 @@ export default Plugin.define({
         answers: {},
         epoch,
       };
+      log("form.created", {
+        formID: String(form.id),
+        sessionID,
+        title: form.title,
+        kind: form.metadata?.kind,
+        fields: pendingForm.fields.map((f: any) => ({
+          key: f?.key,
+          type: f?.type,
+          title: f?.title,
+          options: Array.isArray(f?.options) ? f.options.length : 0,
+          custom: f?.custom,
+        })),
+      });
       stopThinkingCue();
       stopIdleListening();
       context.ui.toast.show({
@@ -1606,6 +1841,7 @@ export default Plugin.define({
         duration: 2500,
       });
       void askCurrentFormField(pendingForm).catch((err) => {
+        log("form.error", { formID: String(form.id), error: String(err?.message || err) }, "error");
         context.ui.toast.show({
           title: "Voice",
           message: `Question error: ${err?.message || err}`,
@@ -1620,6 +1856,7 @@ export default Plugin.define({
       const d = event?.data ?? event;
       const id = d?.id ?? d?.formID;
       if (pendingForm && id !== undefined && String(id) === pendingForm.id) {
+        log("form.settled", { formID: String(id), by: "external_or_event" });
         pendingForm = null;
         stopIdleListening();
       }
@@ -1641,6 +1878,7 @@ export default Plugin.define({
       s.partHadDelta = false;
       s.sawText = true;
       lastSpokenId = s.assistantID;
+      log("stream.text_started", { sessionID: s.sessionID, assistantMessageID: s.assistantID }, "debug");
     };
 
     const onTextDelta = (event: any) => {
@@ -1670,6 +1908,7 @@ export default Plugin.define({
         extractSpeechChunks(s);
         signalStream(s);
       }
+      log("stream.text_ended", { sessionID: s.sessionID, chars: typeof d.text === "string" ? d.text.length : 0, hadDelta: s.partHadDelta }, "debug");
       s.assistantID = null;
     };
 
@@ -1681,6 +1920,13 @@ export default Plugin.define({
       stopResponseTimer();
       stopThinkingCue();
       const stream = currentStream;
+      log("turn.execution_end", {
+        eventType: event?.type,
+        sessionID,
+        sawText: stream?.sawText ?? false,
+        queue: stream?.queue.length ?? 0,
+        activePlay: activePlay ? { purpose: activePlay.purpose, phase: activePlay.phase } : null,
+      });
       if (!stream || stream.sessionID !== sessionID || stream.epoch !== turn.epoch || stream.mode !== "speaking") {
         if (!activePlay) scheduleListen(turn.sessionID, turn.epoch, POST_SPEECH_COOLDOWN_MS);
         return;
@@ -1694,6 +1940,7 @@ export default Plugin.define({
       // Final-answer-only (default) or providers without text events: fetch the
       // final assistant message once the turn settles and speak only its answer.
       void (async () => {
+        const fallbackStarted = Date.now();
         let found: { id: string; text: string } | null = null;
         for (let attempt = 0; attempt < 16; attempt++) {
           if (!mode || turn.epoch !== epoch || currentStream !== stream || stream.mode !== "speaking") return;
@@ -1702,6 +1949,14 @@ export default Plugin.define({
           await delay(150);
         }
         if (!mode || turn.epoch !== epoch || currentStream !== stream || stream.mode !== "speaking") return;
+        log("turn.final_fetch", {
+          sessionID,
+          ms: Date.now() - fallbackStarted,
+          foundID: found?.id ?? null,
+          newMessage: !!found && found.id !== lastSpokenId,
+          chars: found?.text.length ?? 0,
+          text: clip(found?.text ?? "", 500),
+        });
         if (found && found.id !== lastSpokenId) {
           lastSpokenId = found.id;
           stream.buffer += found.text;
@@ -1711,7 +1966,8 @@ export default Plugin.define({
         flushSpeechChunks(stream);
         stream.done = true;
         signalStream(stream);
-      })().catch((err) => {
+      })().catch((err: any) => {
+        log("turn.final_fetch_error", { sessionID, error: String(err?.message || err) }, "error");
         if (currentStream === stream) currentStream = null;
         context.ui.toast.show({
           message: `Voice error: ${err?.message || err}`,
@@ -1736,7 +1992,8 @@ export default Plugin.define({
     ).map(([name, handler]) => {
       try {
         return context.data.on(name, handler);
-      } catch {
+      } catch (err: any) {
+        log("events.subscribe_error", { event: name, error: String(err?.message || err) }, "warn");
         return () => {};
       }
     });
@@ -1756,13 +2013,15 @@ export default Plugin.define({
           run: async () => {
             try {
               const health = await checkHealth();
+              log("health.check", health, health.stt && health.tts ? "info" : "warn");
               context.ui.toast.show({
                 title: "Voice",
                 message: `STT: ${health.stt ? "✓ up" : "✗ down"} · TTS: ${health.tts ? "✓ up" : "✗ down"}`,
                 variant: health.stt && health.tts ? "success" : "error",
                 duration: 5000,
               });
-            } catch (err) {
+            } catch (err: any) {
+              log("health.error", { error: String(err?.message || err) }, "error");
               context.ui.toast.show({
                 message: `Voice check failed: ${err}`,
                 variant: "error",
@@ -1791,7 +2050,8 @@ export default Plugin.define({
               } else {
                 recording = await startRecording(context);
               }
-            } catch (err) {
+            } catch (err: any) {
+              log("ptt.command_error", { error: String(err?.message || err) }, "error");
               recording = null;
               context.ui.toast.show({
                 message: `Voice recording failed: ${err}`,
@@ -1809,7 +2069,8 @@ export default Plugin.define({
           run: async () => {
             try {
               await speakLastResponse(context);
-            } catch (err) {
+            } catch (err: any) {
+              log("speak_last.error", { error: String(err?.message || err) }, "error");
               context.ui.toast.show({
                 message: `Speech failed: ${err}`,
                 variant: "error",
@@ -1912,6 +2173,7 @@ async function checkHealth(): Promise<{ stt: boolean; tts: boolean }> {
 
 async function startRecording(context: any): Promise<ActiveRecording | null> {
   const file = join(tmpdir(), `opencode-voice-${Date.now()}.wav`);
+  log("ptt.start", { file });
   const proc = spawn("rec", ["-q", "-r", "16000", "-c", "1", "-b", "16", file], {
     stdio: "ignore",
   });
@@ -1922,6 +2184,7 @@ async function startRecording(context: any): Promise<ActiveRecording | null> {
       proc.once("error", (err) => reject(err));
     });
   } catch (err: any) {
+    log("ptt.recorder_error", { error: String(err?.message || err) }, "error");
     try {
       unlinkSync(file);
     } catch {}
@@ -1960,6 +2223,8 @@ async function finishRecording(context: any, rec: ActiveRecording) {
   });
 
   try {
+    const sttStarted = Date.now();
+    log("ptt.transcribe_start", { file: rec.file });
     const out = await curl([
       "-sS",
       "-f",
@@ -1974,18 +2239,22 @@ async function finishRecording(context: any, rec: ActiveRecording) {
       `prompt=${STT_PROMPT}`,
     ]);
     const text = String(JSON.parse(out.toString("utf-8")).text || "").trim();
+    log("ptt.transcribe_done", { ms: Date.now() - sttStarted, chars: text.length, text: clip(text, 500), noise: noiseReason(text) });
 
     if (!text || noiseReason(text)) {
+      log("ptt.dropped", { reason: !text ? "empty" : noiseReason(text), text: clip(text) });
       context.ui.toast.show({ message: "No speech detected", variant: "info" });
       return;
     }
 
     const sessionID = await ensureSessionID(context);
     if (!sessionID) {
+      log("ptt.no_session", {}, "warn");
       context.ui.toast.show({ message: "No active session", variant: "error" });
       return;
     }
 
+    log("ptt.submit", { sessionID, text: clip(text, 500) });
     await sendPrompt(context, sessionID, text);
     context.ui.toast.show({
       title: "Voice",
@@ -1993,6 +2262,9 @@ async function finishRecording(context: any, rec: ActiveRecording) {
       variant: "success",
       duration: 3000,
     });
+  } catch (err: any) {
+    log("ptt.error", { error: String(err?.message || err) }, "error");
+    throw err;
   } finally {
     try {
       unlinkSync(rec.file);
@@ -2115,12 +2387,14 @@ async function fetchLastAssistant(context: any, sessionID: string): Promise<{ id
 async function speakLastResponse(context: any) {
   const sessionID = currentSessionID(context);
   if (!sessionID) {
+    log("speak_last.no_session", {}, "warn");
     context.ui.toast.show({ message: "No active session", variant: "error" });
     return;
   }
 
   const last = await fetchLastAssistant(context, sessionID);
   if (!last) {
+    log("speak_last.nothing", { sessionID }, "info");
     context.ui.toast.show({ message: "No response to speak", variant: "info" });
     return;
   }
@@ -2139,7 +2413,8 @@ async function speakLastResponse(context: any) {
     voice: process.env.KNET_VOICE || "af_heart",
     response_format: "mp3",
   });
-
+  const ttsStarted = Date.now();
+  log("speak_last.tts_start", { sessionID, chars: last.text.length });
   await curl([
     "-sS",
     "-f",
@@ -2153,6 +2428,7 @@ async function speakLastResponse(context: any) {
     "-o",
     tempFile,
   ]);
+  log("speak_last.tts_done", { sessionID, ms: Date.now() - ttsStarted });
 
   context.ui.toast.show({
     title: "Voice",
@@ -2161,13 +2437,16 @@ async function speakLastResponse(context: any) {
     duration: 2000,
   });
 
+  log("speak_last.play_start", { sessionID, file: tempFile });
   const player = spawn("afplay", [tempFile], { stdio: "ignore" });
-  player.once("close", () => {
+  player.once("close", (code) => {
+    log("speak_last.play_end", { sessionID, code });
     try {
       unlinkSync(tempFile);
     } catch {}
   });
   player.once("error", (err) => {
+    log("speak_last.play_error", { sessionID, error: err.message }, "error");
     try {
       unlinkSync(tempFile);
     } catch {}
