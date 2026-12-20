@@ -32,9 +32,10 @@ do {
 let hw = engine.outputNode.inputFormat(forBus: 0)
 engine.connect(engine.mainMixerNode, to: engine.outputNode, format: hw)
 
+let mixerOut = engine.mainMixerNode.outputFormat(forBus: 0)
 let playerFormat = AVAudioFormat(
     commonFormat: .pcmFormatFloat32,
-    sampleRate: 24000,
+    sampleRate: mixerOut.sampleRate,
     channels: 1,
     interleaved: false
 )!
@@ -53,6 +54,7 @@ let monoInFmt = AVAudioFormat(
 let converter = AVAudioConverter(from: monoInFmt, to: outFmt)!
 let stdoutHandle = FileHandle.standardOutput
 var currentFile: AVAudioFile?
+var currentBuffer: AVAudioPCMBuffer?
 var playing = false
 var paused = false
 var playGeneration = 0
@@ -86,18 +88,50 @@ func startPlayback(_ path: String) {
     playing = false
     paused = false
     currentFile = nil
+    currentBuffer = nil
     guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else {
         fputs("PLAY_ERROR open\n", stderr)
         return
     }
-    let f = file.processingFormat
-    if f.channelCount != 1 || abs(f.sampleRate - 24000) > 1 {
-        fputs("PLAY_ERROR format \(f.sampleRate)hz \(f.channelCount)ch\n", stderr)
+    let srcFmt = file.processingFormat
+    let srcFrames = AVAudioFrameCount(file.length)
+    guard srcFrames > 0, let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: srcFrames) else {
+        fputs("PLAY_ERROR empty\n", stderr)
+        return
+    }
+    do {
+        try file.read(into: srcBuf)
+    } catch {
+        fputs("PLAY_ERROR read \(error)\n", stderr)
+        return
+    }
+    guard let conv = AVAudioConverter(from: srcFmt, to: playerFormat) else {
+        fputs("PLAY_ERROR converter\n", stderr)
+        return
+    }
+    let ratio = playerFormat.sampleRate / srcFmt.sampleRate
+    let outCap = AVAudioFrameCount(Double(srcBuf.frameLength) * ratio) + 4096
+    guard let outBuf = AVAudioPCMBuffer(pcmFormat: playerFormat, frameCapacity: outCap) else {
+        fputs("PLAY_ERROR buffer\n", stderr)
+        return
+    }
+    var convErr: NSError?
+    var fed = false
+    let inputBlock: AVAudioConverterInputBlock = { _, status in
+        if fed { status.pointee = .endOfStream; return nil }
+        fed = true
+        status.pointee = .haveData
+        return srcBuf
+    }
+    let convStatus = conv.convert(to: outBuf, error: &convErr, withInputFrom: inputBlock)
+    if convStatus == .error || outBuf.frameLength == 0 {
+        fputs("PLAY_ERROR convert \(String(describing: convErr))\n", stderr)
         return
     }
     currentFile = file
+    currentBuffer = outBuf
     playing = true
-    player.scheduleFile(file, at: nil, completionHandler: {
+    player.scheduleBuffer(outBuf, completionHandler: {
         DispatchQueue.main.async {
             if gen == playGeneration && playing && !paused {
                 playing = false
@@ -132,6 +166,7 @@ func stopPlayback() {
         paused = false
         player.stop()
         currentFile = nil
+        currentBuffer = nil
         fputs("STOPPED\n", stderr)
     }
 }

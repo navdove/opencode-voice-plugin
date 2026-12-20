@@ -40,6 +40,7 @@ const BARGE_FRAMES = Number(process.env.KNET_BARGE_FRAMES) || 4;
 const BARGE_SKIP_MS = Number(process.env.KNET_BARGE_SKIP_MS) || 300;
 const BARGE_MIN_WORDS = Number(process.env.KNET_BARGE_MIN_WORDS) || 2;
 const BARGE_ECHO_FACTOR = Number(process.env.KNET_BARGE_ECHO_FACTOR) || 1.6;
+const BARGE_ECHO_PEAK_FACTOR = Number(process.env.KNET_BARGE_ECHO_PEAK_FACTOR) || 2.0;
 const BARGE_PREROLL_FRAMES = 4;
 const PCM_FRAME_BYTES = 640; // 320 samples * 2 bytes = 20ms at 16kHz mono int16
 const PCM_FRAME_MS = 20;
@@ -142,6 +143,8 @@ type ActivePlay = {
   purpose: "answer" | "question";
   text: string;
   echoFloor: number;
+  echoP90: number;
+  rmsWindow: number[];
   peakRms: number;
   triggerRms: number;
   above: number;
@@ -296,6 +299,7 @@ function isUnfinished(text: string): boolean {
 const STOP_LISTENING_RE =
   /\b(stop|pause) listening\b|\bgo to sleep\b|\b(mute|turn off) the mic(rophone)?\b|\bmic off\b/i;
 const STOP_ONLY_RE =
+  /^\s*(?:(?:ok|okay|alright|that'?s|thats|i'?ve|ive|i have)[,\s]+)*(?:(?:stop|pause|quiet|be quiet|shut up|silence|mute|cancel|never ?mind|wait|hold on|no|nope|thanks|thank you|thanks a lot)(?:[,\s]+(?:already|now|please|it|that|reading|talking|speaking|to me))*|(?:i'?ve\s+|i\s+have\s+|i\s+)?(?:know\s+)?(?:heard|had)\s+(?:it|that|enough)(?:\s+enough)?|enough(?:\s+already|\s+please)?|stop\s+(?:talking|reading|speaking)(?:\s+please)?)[.!?]*\s*$/i;
   /^\W*(?:stop|quiet|be quiet|shut up|thanks|thank you|thanks a lot|never ?mind|cancel|wait|hold on|no|nope)\W*$/i;
 const REPEAT_RE =
   /^\W*(?:say (?:that )?again|repeat(?: that)?(?: please)?|come again|what did you say|what was that)\W*$/i;
@@ -352,6 +356,32 @@ function flushSpeechChunks(stream: Pick<TurnStream, "buffer" | "queue">) {
   const rest = stream.buffer.trim();
   stream.buffer = "";
   if (rest) stream.queue.push(rest);
+}
+
+function splitFinalAnswer(text: string, maxChars = 4500): string[] {
+  let rest = text.trim();
+  if (!rest) return [];
+  if (rest.length <= maxChars) return [rest];
+  const chunks: string[] = [];
+  while (rest.length > maxChars) {
+    let cut = rest.lastIndexOf("\n\n", maxChars);
+    if (cut < maxChars * 0.5) cut = rest.lastIndexOf(". ", maxChars);
+    if (cut < maxChars * 0.5) cut = rest.lastIndexOf(" ", maxChars);
+    if (cut < 1) cut = maxChars;
+    const step = rest[cut] === "." ? cut + 1 : cut;
+    chunks.push(rest.slice(0, step).trim());
+    rest = rest.slice(step).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks.filter(Boolean);
+}
+
+function bargeThreshold(play: Pick<ActivePlay, "echoFloor" | "echoP90">): number {
+  return Math.max(
+    BARGE_IN_RMS,
+    play.echoFloor * BARGE_ECHO_FACTOR,
+    play.echoP90 * BARGE_ECHO_PEAK_FACTOR,
+  );
 }
 
 const ECHO_STOP_WORDS = new Set([
@@ -724,7 +754,8 @@ export default Plugin.define({
         purpose: play.purpose,
         rms: +play.triggerRms.toFixed(4),
         echoFloor: +play.echoFloor.toFixed(4),
-        threshold: +Math.max(BARGE_IN_RMS, play.echoFloor * BARGE_ECHO_FACTOR).toFixed(4),
+        p90: +play.echoP90.toFixed(4),
+        threshold: +bargeThreshold(play).toFixed(4),
         peakRms: +play.peakRms.toFixed(4),
         elapsedMs: Date.now() - play.startedAt,
         chars: play.text.length,
@@ -821,8 +852,16 @@ export default Plugin.define({
         // Slow envelope of the echo/noise floor so loud speaker bleed doesn't
         // look like speech; real barge-in jumps well above this floor.
         play.echoFloor = play.echoFloor + (rms - play.echoFloor) * 0.1;
+        play.rmsWindow.push(rms);
+        if (play.rmsWindow.length > 100) play.rmsWindow.shift();
+        if (play.rmsWindow.length >= 60) {
+          const sorted = play.rmsWindow.slice().sort((a, b) => a - b);
+          play.echoP90 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))];
+        } else {
+          play.echoP90 = 0;
+        }
         if (Date.now() - play.startedAt < BARGE_SKIP_MS) return;
-        const threshold = Math.max(BARGE_IN_RMS, play.echoFloor * BARGE_ECHO_FACTOR);
+        const threshold = bargeThreshold(play);
         if (rms >= threshold) play.above++;
         else play.above = 0;
         if (play.above >= BARGE_FRAMES) {
@@ -1581,6 +1620,8 @@ export default Plugin.define({
           purpose,
           text,
           echoFloor: 0,
+          echoP90: 0,
+          rmsWindow: [],
           peakRms: 0,
           triggerRms: 0,
           above: 0,
@@ -1598,6 +1639,7 @@ export default Plugin.define({
               kind: final.kind,
               elapsedMs: Date.now() - playStarted,
               echoFloor: +entry.echoFloor.toFixed(4),
+              p90: +entry.echoP90.toFixed(4),
               peakRms: +entry.peakRms.toFixed(4),
             });
             resolve(final);
@@ -1959,9 +2001,15 @@ export default Plugin.define({
         });
         if (found && found.id !== lastSpokenId) {
           lastSpokenId = found.id;
-          stream.buffer += found.text;
           stream.sawText = true;
-          extractSpeechChunks(stream);
+          if (STREAM_SPEECH) {
+            stream.buffer += found.text;
+            extractSpeechChunks(stream);
+          } else {
+            // Final-only mode: speak the whole answer as one (or a few)
+            // TTS call(s) so there are no inter-sentence playback gaps.
+            for (const chunk of splitFinalAnswer(found.text)) stream.queue.push(chunk);
+          }
         }
         flushSpeechChunks(stream);
         stream.done = true;
