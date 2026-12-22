@@ -6,8 +6,8 @@
 import { execSync } from "child_process";
 import { writeFileSync } from "fs";
 
-const STT_URL = "http://127.0.0.1:8088";
-const TTS_URL = "http://127.0.0.1:8880";
+const STT_URL = process.env.KNET_STT_URL || "http://127.0.0.1:8088";
+const TTS_URL = process.env.KNET_TTS_URL || "http://127.0.0.1:8880";
 
 function curl(url, options = {}) {
   let cmd = `curl -s`;

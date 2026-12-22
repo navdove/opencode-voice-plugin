@@ -1,6 +1,7 @@
-# OpenCode Voice Voice Plugin for OpenCode
+# OpenCode Voice Plugin
 
-Voice input/output for OpenCode using OpenCode Voice local STT/TTS services.
+Hands-free voice input/output for OpenCode using OpenAI-compatible STT/TTS services.
+Defaults point at `127.0.0.1:8088` (STT) and `127.0.0.1:8880` (TTS); override with `KNET_STT_URL` / `KNET_TTS_URL`.
 
 ## Services
 
@@ -34,12 +35,6 @@ export KNET_STT_URL="http://127.0.0.1:8088"
 export KNET_TTS_URL="http://127.0.0.1:8880"
 ```
 
-Or use IP addresses directly:
-
-```bash
-export KNET_STT_URL="http://127.0.0.1:8088"
-export KNET_TTS_URL="http://127.0.0.1:8880"
-```
 
 ## Tools
 
@@ -77,16 +72,35 @@ List available Kokoro TTS voices.
 
 **Output:** List of voice IDs
 
-## Commands
+## Voice modes
 
-### `/voice-health`
+- **Push-to-talk** (`Ctrl+Shift+R`): record (toggle) → transcribe → send as a prompt.
+- **Speak last response** (`Ctrl+Shift+S`): synthesize and play the last assistant answer.
+- **Persistent voice mode** (`Ctrl+Alt+V`, `/voice-mode` / `/vm`): continuous hands-free listening; sends each utterance as a prompt and speaks only the final answer (reasoning and pre-tool commentary are skipped).
+  - **Barge-in**: speak while the answer is playing to interrupt. `ok, go on` / `continue` / `keep going` etc. resume paused playback from the same sample; `repeat` restarts it; `stop`, `pause`, `quiet`, `enough`, `thanks` stop playback silently; anything else becomes a new prompt. Single non-control words (coughs, "mm") don't interrupt.
+  - **Question forms**: when OpenCode asks a multiple-choice question, the question and numbered options are spoken (`Option 1: …`, `Option 2: …`); answer by number, ordinal, option label, or free text.
+  - **Echo handling**: on macOS a small Swift helper uses Apple voice processing (AEC) for mic capture and playback in one voice-processing graph. A rolling echo floor, peak-echo threshold, transcript echo guard, and post-speech cooldown prevent speaker bleed from triggering interruptions.
+- **Dictation mode** (`Ctrl+Alt+D`, `/voice-dictation` / `/vd` / `/dictation`): continuous voice input, replies stay on screen and are not spoken; question forms are left to the TUI.
+- **Health check** (`Ctrl+Shift+V`, `/voice-health`): check STT/TTS service availability.
 
-Check STT/TTS service health and status.
+The first time persistent mode starts, the macOS audio helper is compiled with `swiftc` and cached at `~/.cache/opencode/voice-helper/aec-helper`.
 
-## TUI Keybindings
+### Tuning variables
 
-- `Ctrl+Shift+V`: Check voice services health
-- `Ctrl+Shift+T`: Transcribe clipboard audio (TODO)
+| Variable | Default | Purpose |
+|---|---|---|
+| `KNET_STT_URL` | `http://127.0.0.1:8088` | STT endpoint |
+| `KNET_TTS_URL` | `http://127.0.0.1:8880` | TTS endpoint |
+| `KNET_VOICE` | `af_heart` | Kokoro voice |
+| `KNET_SPEECH_RMS` | `0.02` | Idle VAD speech threshold |
+| `KNET_BARGE_IN_RMS` | `0.03` | Minimum barge-in RMS |
+| `KNET_BARGE_ECHO_FACTOR` | `1.6` | Floor echo multiplier |
+| `KNET_BARGE_ECHO_PEAK_FACTOR` | `2.0` | 90th-percentile echo multiplier |
+| `KNET_BARGE_MIN_WORDS` | `2` | Words needed to interrupt a reply |
+| `KNET_FRAGMENT_WAIT_MS` | `2000` | Wait for the rest of an unfinished phrase |
+| `KNET_STREAM_SPEECH` | unset | Set to `1` for live sentence streaming (may speak pre-tool commentary) |
+| `KNET_CUE_AFTER_MS` / `KNET_CUE_EVERY_MS` / `KNET_CUE_MAX` | `800` / `3000` / `5` | Thinking-cue blip timing |
+| `KNET_STT_PROMPT` | OpenCode vocabulary | Whisper vocabulary prompt |
 
 ## API Endpoints
 
@@ -154,7 +168,7 @@ node test-curl.js
 View plugin logs:
 
 ```bash
-opencode logs | grep knet.voice
+grep knet.voice ~/.local/state/opencode/voice/voice.log
 ```
 
 ### Structured debug log
@@ -193,7 +207,7 @@ Top voices from Kokoro TTS:
 - `bm_george` (grade C)
 - `bm_daniel` (grade C)
 
-Full list: Use `voice_list_voices` tool or visit `http://127.0.0.1:8880/v1/audio/voices`
+Full list: Use `voice_list_voices` tool or visit `${KNET_TTS_URL}/v1/audio/voices`
 
 ## License
 
