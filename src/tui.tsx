@@ -485,7 +485,9 @@ export default Plugin.define({
 
     // ---- persistent voice mode state ----
     const [modeOn, setModeOn] = createSignal(false);
+    const [dictationOn, setDictationOn] = createSignal(false);
     let mode = false;
+    let modeSilent = false;
     let epoch = 0;
     let vad: ActiveRecording | null = null;
     let vadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -533,7 +535,7 @@ export default Plugin.define({
     };
 
     const scheduleThinkingCue = () => {
-      if (cueCount >= CUE_MAX || !mode || !awaiting) {
+      if (modeSilent || cueCount >= CUE_MAX || !mode || !awaiting) {
         cueTimer = null;
         return;
       }
@@ -558,6 +560,7 @@ export default Plugin.define({
 
     const startThinkingCue = () => {
       stopThinkingCue();
+      if (modeSilent) return;
       cueCount = 0;
       scheduleThinkingCue();
     };
@@ -1041,8 +1044,11 @@ export default Plugin.define({
 
     const disableMode = (silent = false) => {
       if (!mode) return;
-      log("mode.off", { silent, epoch });
+      log("mode.off", { silent, epoch, dictation: modeSilent });
+      const wasDictation = modeSilent;
       mode = false;
+      modeSilent = false;
+      setDictationOn(false);
       epoch++;
       awaiting = null;
       stopResponseTimer();
@@ -1064,7 +1070,7 @@ export default Plugin.define({
       if (!silent) {
         context.ui.toast.show({
           title: "Voice",
-          message: "Voice mode OFF",
+          message: wasDictation ? "Dictation mode OFF" : "Voice mode OFF",
           variant: "info",
           duration: 2500,
         });
@@ -1256,7 +1262,7 @@ export default Plugin.define({
         await sendPrompt(context, sessionID, text);
         log("prompt.submitted", { sessionID, ms: Date.now() - submitStarted });
         if (!mode || myEpoch !== epoch || currentStream !== stream) return;
-        startThinkingCue();
+        if (!modeSilent) startThinkingCue();
         void runTurnStream(stream);
       } catch (err: any) {
         log("prompt.submit_error", { sessionID, ms: Date.now() - submitStarted, error: String(err?.message || err) }, "error");
@@ -1348,7 +1354,11 @@ export default Plugin.define({
         return;
       }
       if (isRepeatPhrase(text)) {
-        log("utterance.repeat", { text: clip(text) });
+        log("utterance.repeat", { text: clip(text), dictation: modeSilent });
+        if (modeSilent) {
+          scheduleListen(sessionID, myEpoch, 150);
+          return;
+        }
         await repeatLastResponse(sessionID, myEpoch);
         return;
       }
@@ -1655,10 +1665,13 @@ export default Plugin.define({
       });
     };
 
-    const toggleVoiceMode = async () => {
+    const toggleVoiceMode = async (wantSilent = false) => {
       if (mode) {
-        disableMode();
-        return;
+        if (modeSilent === wantSilent) {
+          disableMode();
+          return;
+        }
+        disableMode(true);
       }
 
       const sessionID = await ensureSessionID(context);
@@ -1669,10 +1682,12 @@ export default Plugin.define({
       }
 
       mode = true;
+      modeSilent = wantSilent;
       epoch++;
       const myEpoch = epoch;
       setModeOn(true);
-      log("mode.on", { sessionID, epoch: myEpoch });
+      setDictationOn(wantSilent);
+      log("mode.on", { sessionID, epoch: myEpoch, dictation: wantSilent });
 
       // Remember the latest assistant message so we never re-speak history.
       void fetchLastAssistant(context, sessionID).then((last) => {
@@ -1681,7 +1696,9 @@ export default Plugin.define({
 
       context.ui.toast.show({
         title: "Voice",
-        message: "Voice mode ON — listening (Ctrl+Alt+V to stop)",
+        message: wantSilent
+          ? "Dictation mode ON — listening, replies stay on screen (Ctrl+Alt+D to stop)"
+          : "Voice mode ON — listening (Ctrl+Alt+V to stop)",
         variant: "success",
         duration: 3000,
       });
@@ -1847,7 +1864,7 @@ export default Plugin.define({
     const onFormCreated = (event: any) => {
       const d = event?.data ?? event;
       const form = d?.form;
-      if (!mode || !form) return;
+      if (!mode || modeSilent || !form) return;
       if (form.metadata?.kind !== "question") return;
       const sessionID = String(form.sessionID ?? "");
       if (!sessionID) return;
@@ -1906,7 +1923,7 @@ export default Plugin.define({
 
     const streamEligible = (d: any): TurnStream | null => {
       const s = currentStream;
-      if (!mode || !s || s.mode !== "speaking" || s.epoch !== epoch) return null;
+      if (!mode || modeSilent || !s || s.mode !== "speaking" || s.epoch !== epoch) return null;
       if (d?.sessionID && d.sessionID !== s.sessionID) return null;
       return s;
     };
@@ -1971,6 +1988,14 @@ export default Plugin.define({
       });
       if (!stream || stream.sessionID !== sessionID || stream.epoch !== turn.epoch || stream.mode !== "speaking") {
         if (!activePlay) scheduleListen(turn.sessionID, turn.epoch, POST_SPEECH_COOLDOWN_MS);
+        return;
+      }
+      if (modeSilent) {
+        // Dictation mode: leave the reply on screen; just keep listening.
+        log("turn.silent_mode", { sessionID });
+        stream.done = true;
+        stream.queue = [];
+        signalStream(stream);
         return;
       }
       if (stream.sawText) {
@@ -2134,7 +2159,18 @@ export default Plugin.define({
           palette: true,
           slash: { name: "voice-mode", aliases: ["vm"], arguments: false },
           run: async () => {
-            await toggleVoiceMode();
+            await toggleVoiceMode(false);
+          },
+        },
+        {
+          id: "knet.voice.dictate",
+          title: "Toggle voice dictation mode (replies not spoken)",
+          group: "Voice",
+          bind: "ctrl+alt+d",
+          palette: true,
+          slash: { name: "voice-dictation", aliases: ["vd", "dictation"], arguments: false },
+          run: async () => {
+            await toggleVoiceMode(true);
           },
         },
       ],
@@ -2147,7 +2183,11 @@ export default Plugin.define({
         return (
           <text fg={modeOn() ? "#5fd75f" : context.theme.text.muted}>
             {" "}
-            {modeOn() ? "🎙 Voice mode ON (Ctrl+Alt+V to stop)" : "🎤 Voice (Ctrl+Shift+R)"}
+            {modeOn()
+              ? dictationOn()
+                ? "🎙 Dictation ON (Ctrl+Alt+D to stop)"
+                : "🎙 Voice mode ON (Ctrl+Alt+V to stop)"
+              : "🎤 Voice (Ctrl+Shift+R)"}
           </text>
         );
       },
