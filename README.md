@@ -26,6 +26,16 @@ Add to `opencode.jsonc`:
 }
 ```
 
+## File locations
+
+| What | Path |
+|---|---|
+| Source checkout (this repo) | `/path/to/opencode-voice-plugin` |
+| Installed plugin loaded by OpenCode | `~/.config/opencode/plugins/voice` |
+| Private endpoint overrides (git-ignored) | `~/.config/opencode/plugins/voice/local.json` or `~/.config/opencode/voice.json` |
+| Compiled audio helper cache | `~/.cache/opencode/voice-helper/aec-helper` |
+| Plugin log | `~/.local/state/opencode/voice/voice.log` |
+
 ## Environment Variables
 
 Set the service URLs:
