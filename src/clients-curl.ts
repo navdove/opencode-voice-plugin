@@ -1,10 +1,8 @@
 /**
- * OpenCode Voice STT/TTS clients using curl subprocess.
+ * OpenAI-compatible STT/TTS clients using curl subprocess.
  * Works around macOS Local Network permission issues with Node.js.
  *
- * Services:
- * - STT: Cohere Transcribe 2 Nano (CrispASR) at 127.0.0.1:8088
- * - TTS: Kokoro af_heart at 127.0.0.1:8880
+ * Endpoints are resolved in config.ts (env KNET_STT_URL / KNET_TTS_URL, config file, or localhost).
  */
 
 import { execFile } from "child_process";
@@ -12,9 +10,8 @@ import { randomUUID } from "crypto";
 import { mkdirSync, writeFileSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { STT_URL, TTS_URL } from "./config.js";
 
-const STT_URL = process.env.KNET_STT_URL || "http://127.0.0.1:8088";
-const TTS_URL = process.env.KNET_TTS_URL || "http://127.0.0.1:8880";
 
 export interface SttResult {
   text: string;

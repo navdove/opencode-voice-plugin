@@ -26,3 +26,5 @@ dist/
 *.swp
 *.swo
 *~
+# Local endpoint overrides (private)
+local.json

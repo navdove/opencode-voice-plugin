@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Simple test for OpenCode Voice STT/TTS services (no TypeScript needed)
+ * Simple test for STT/TTS services (no TypeScript needed)
  */
 
 import { readFileSync, writeFileSync } from "fs";
@@ -9,7 +9,7 @@ const STT_URL = process.env.KNET_STT_URL || "http://127.0.0.1:8088";
 const TTS_URL = process.env.KNET_TTS_URL || "http://127.0.0.1:8880";
 
 async function test() {
-  console.log("=== OpenCode Voice STT/TTS Test ===\n");
+  console.log("=== STT/TTS Test ===\n");
 
   // Health checks
   console.log("1. Health checks...");

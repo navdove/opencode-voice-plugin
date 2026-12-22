@@ -13,9 +13,8 @@ import { execFile, spawn } from "child_process";
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, join } from "path";
+import { STT_URL, TTS_URL } from "./config.js";
 
-const STT_URL = process.env.KNET_STT_URL || "http://127.0.0.1:8088";
-const TTS_URL = process.env.KNET_TTS_URL || "http://127.0.0.1:8880";
 
 // Persistent-mode VAD tuning (sox `silence` effect).
 const VAD_THRESHOLD = process.env.KNET_VAD_THRESHOLD || "1%";

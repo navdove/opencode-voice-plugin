@@ -1,12 +1,12 @@
 # OpenCode Voice Plugin
 
 Hands-free voice input/output for OpenCode using OpenAI-compatible STT/TTS services.
-Defaults point at `127.0.0.1:8088` (STT) and `127.0.0.1:8880` (TTS); override with `KNET_STT_URL` / `KNET_TTS_URL`.
+Configure the endpoints with `KNET_STT_URL` / `KNET_TTS_URL` or a config file.
 
 ## Services
 
-- **STT**: Cohere Transcribe 2 Nano (CrispASR) at `127.0.0.1:8088`
-- **TTS**: Kokoro af_heart at `127.0.0.1:8880`
+- **STT**: OpenAI-compatible endpoint (`KNET_STT_URL`, default `http://127.0.0.1:8088`)
+- **TTS**: OpenAI-compatible endpoint (`KNET_TTS_URL`, default `http://127.0.0.1:8880`)
 
 ## Installation
 
@@ -28,11 +28,20 @@ Add to `opencode.jsonc`:
 
 ## Environment Variables
 
-Override default service URLs:
+Set the service URLs:
 
 ```bash
 export KNET_STT_URL="http://127.0.0.1:8088"
 export KNET_TTS_URL="http://127.0.0.1:8880"
+```
+
+Or put them in `~/.config/opencode/voice.json` (or a git-ignored `local.json` beside the plugin):
+
+```json
+{
+  "sttUrl": "http://127.0.0.1:8088",
+  "ttsUrl": "http://127.0.0.1:8880"
+}
 ```
 
 

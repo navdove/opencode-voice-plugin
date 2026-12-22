@@ -24,7 +24,7 @@ function curl(url, options = {}) {
 }
 
 async function test() {
-  console.log("=== OpenCode Voice STT/TTS Test (curl-based) ===\n");
+  console.log("=== STT/TTS Test (curl-based) ===\n");
 
   // Health checks
   console.log("1. Health checks...");

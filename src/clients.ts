@@ -1,9 +1,7 @@
 /**
- * OpenCode Voice STT/TTS clients for OpenCode voice plugin.
+ * OpenAI-compatible STT/TTS clients for OpenCode voice plugin.
  *
- * Services (from fleet-design.json):
- * - Cohere STT: 127.0.0.1:8088 (Cohere Transcribe 2 Nano / CrispASR)
- * - Kokoro TTS: 127.0.0.1:8880 (Kokoro af_heart, OpenAI-compatible)
+ * Endpoints are resolved in config.ts (env KNET_STT_URL / KNET_TTS_URL, config file, or localhost).
  *
  * Note: Uses http module instead of fetch to work around macOS Local Network permission issues.
  */
@@ -11,9 +9,8 @@
 import * as http from "http";
 import * as https from "https";
 import { URL } from "url";
+import { STT_URL, TTS_URL } from "./config.js";
 
-const STT_URL = process.env.KNET_STT_URL || "http://127.0.0.1:8088";
-const TTS_URL = process.env.KNET_TTS_URL || "http://127.0.0.1:8880";
 
 export interface SttResult {
   text: string;

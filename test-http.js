@@ -37,7 +37,7 @@ function httpRequest(url, options, body) {
 }
 
 async function test() {
-  console.log("=== OpenCode Voice STT/TTS Test (http module) ===\n");
+  console.log("=== STT/TTS Test (http module) ===\n");
 
   // Health checks
   console.log("1. Health checks...");

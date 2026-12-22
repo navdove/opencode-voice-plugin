@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Test script for OpenCode Voice STT/TTS services
+ * Test script for STT/TTS services
  * Run: node test-services.js
  */
 
 import { transcribe, synthesize, listVoices, healthCheck } from "./src/clients.js";
 
 async function main() {
-  console.log("=== OpenCode Voice STT/TTS Service Test ===\n");
+  console.log("=== STT/TTS Service Test ===\n");
 
   // Health check
   console.log("1. Health check...");
@@ -16,7 +16,7 @@ async function main() {
   console.log(`   TTS: ${health.tts ? "✓ up" : "✗ down"}\n`);
 
   if (!health.stt || !health.tts) {
-    console.error("Services not reachable. Check 127.0.0.1 connectivity.");
+    console.error("Services not reachable. Check STT/TTS endpoint connectivity.");
     process.exit(1);
   }
 

@@ -1,9 +1,8 @@
 /**
- * OpenCode Voice Plugin - OpenCode Voice STT/TTS integration
+ * OpenCode Voice Plugin - STT/TTS integration
  *
- * Provides voice_transcribe and voice_speak tools using:
- * - Cohere STT (127.0.0.1:8088) for speech-to-text
- * - Kokoro TTS (127.0.0.1:8880) for text-to-speech
+ * Provides voice_transcribe and voice_speak tools using OpenAI-compatible
+ * STT and TTS endpoints (see config.ts).
  *
  * Uses curl subprocess to work around macOS Local Network permission issues.
  */
@@ -52,7 +51,7 @@ export default Plugin.define({
       editor.add({
         name: "voice_transcribe",
         description:
-          "Transcribe audio to text using OpenCode Voice Cohere STT (CrispASR). " +
+          "Transcribe audio to text using the configured OpenAI-compatible STT endpoint. " +
           "Provide base64-encoded audio (WAV, MP3, or OGG) and optional language code.",
         input: {
           type: "object",
@@ -102,7 +101,7 @@ export default Plugin.define({
       editor.add({
         name: "voice_speak",
         description:
-          "Convert text to speech using OpenCode Voice Kokoro TTS. " +
+          "Convert text to speech using the configured OpenAI-compatible TTS endpoint. " +
           "Returns audio (MP3 by default).",
         input: {
           type: "object",
