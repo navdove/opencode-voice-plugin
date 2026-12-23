@@ -100,6 +100,7 @@ List available Kokoro TTS voices.
   - **Question forms**: when OpenCode asks a multiple-choice question, the question and numbered options are spoken (`Option 1: …`, `Option 2: …`); answer by number, ordinal, option label, or free text.
   - **Echo handling**: on macOS a small Swift helper uses Apple voice processing (AEC) for mic capture and playback in one voice-processing graph. A rolling echo floor, peak-echo threshold, transcript echo guard, and post-speech cooldown prevent speaker bleed from triggering interruptions.
 - **Dictation mode** (`Ctrl+Alt+D`, `/voice-dictation` / `/vd` / `/dictation`): continuous voice input, replies stay on screen and are not spoken; question forms are left to the TUI.
+- **Speak-only mode** (`Ctrl+Alt+S`, `/voice-speak` / `/vs` / `/speak-only`): replies to typed prompts are spoken automatically; the microphone stays off (no listening, no barge-in). Press the shortcut again to stop playback and exit.
 - **Health check** (`Ctrl+Shift+V`, `/voice-health`): check STT/TTS service availability.
 
 The first time persistent mode starts, the macOS audio helper is compiled with `swiftc` and cached at `~/.cache/opencode/voice-helper/aec-helper`.
@@ -206,7 +207,7 @@ levels (`peakRms`, `totalMs`), STT/TTS timing, playback start/end with echo
 floor and peak RMS, barge transcripts and how each was classified
 (`echo_ignored`, `continue`, `repeat`, `stop_only`, `single_word_resume`,
 `new_request`), fragments, form questions/answers, streaming turns, manual
-push-to-talk, and server tool calls.
+push-to-talk, speak-only responses, and server tool calls.
 
 | Variable | Default | Purpose |
 |---|---|---|

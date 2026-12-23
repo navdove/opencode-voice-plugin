@@ -6,6 +6,8 @@
  * - Ctrl+Shift+R               : record (toggle) -> transcribe -> insert into prompt
  * - Ctrl+Shift+S               : speak the last assistant response
  * - Ctrl+Alt+V / /voice-mode   : persistent hands-free voice mode
+ * - Ctrl+Alt+D / /voice-dictation : voice input only (replies stay on screen)
+ * - Ctrl+Alt+S / /voice-speak  : speak-only mode (replies spoken, mic off)
  */
 import { Plugin } from "@opencode/plugin/tui";
 import { createSignal } from "solid-js";
@@ -483,10 +485,17 @@ export default Plugin.define({
     void ensureAecHelperBinary().catch(() => {});
 
     // ---- persistent voice mode state ----
+    type VoiceModeKind = "full" | "dictation" | "speak-only";
     const [modeOn, setModeOn] = createSignal(false);
     const [dictationOn, setDictationOn] = createSignal(false);
+    const [speakOnlyOn, setSpeakOnlyOn] = createSignal(false);
     let mode = false;
     let modeSilent = false;
+    let modeSpeakOnly = false;
+    let speakOnlySessionID: string | null = null;
+    let speakOnlyTurn = 0;
+    let speakOnlyPlayer: ReturnType<typeof spawn> | null = null;
+    const modeKind = (): VoiceModeKind => (modeSpeakOnly ? "speak-only" : modeSilent ? "dictation" : "full");
     let epoch = 0;
     let vad: ActiveRecording | null = null;
     let vadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -534,7 +543,7 @@ export default Plugin.define({
     };
 
     const scheduleThinkingCue = () => {
-      if (modeSilent || cueCount >= CUE_MAX || !mode || !awaiting) {
+      if (modeSilent || modeSpeakOnly || cueCount >= CUE_MAX || !mode || !awaiting) {
         cueTimer = null;
         return;
       }
@@ -559,7 +568,7 @@ export default Plugin.define({
 
     const startThinkingCue = () => {
       stopThinkingCue();
-      if (modeSilent) return;
+      if (modeSilent || modeSpeakOnly) return;
       cueCount = 0;
       scheduleThinkingCue();
     };
@@ -774,7 +783,7 @@ export default Plugin.define({
     };
 
     const processIdleFrame = (frame: Buffer) => {
-      if (!mode || activePlay) return;
+      if (!mode || modeSpeakOnly || activePlay) return;
       if (awaiting && !pendingForm) return;
       if (!listenGate || listenGate.epoch !== epoch) return;
       if (Date.now() < listenGate.until) return;
@@ -904,7 +913,7 @@ export default Plugin.define({
 
       helperStartPromise = (async () => {
         const bin = await ensureAecHelperBinary();
-        if (!mode) throw new Error("voice mode is off");
+        if (!mode || modeSpeakOnly) throw new Error("voice mode is off");
         const spawnStart = Date.now();
         const proc = spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
         log("helper.spawn", { bin });
@@ -1041,17 +1050,32 @@ export default Plugin.define({
       }
     };
 
+    const stopSpeakOnlyPlayback = () => {
+      const player = speakOnlyPlayer;
+      speakOnlyPlayer = null;
+      if (player) {
+        try {
+          player.kill("SIGTERM");
+        } catch {}
+      }
+    };
+
     const disableMode = (silent = false) => {
       if (!mode) return;
-      log("mode.off", { silent, epoch, dictation: modeSilent });
-      const wasDictation = modeSilent;
+      const wasKind = modeKind();
+      log("mode.off", { silent, epoch, mode: wasKind, dictation: modeSilent });
       mode = false;
       modeSilent = false;
+      modeSpeakOnly = false;
+      speakOnlySessionID = null;
+      speakOnlyTurn++;
       setDictationOn(false);
+      setSpeakOnlyOn(false);
       epoch++;
       awaiting = null;
       stopResponseTimer();
       stopThinkingCue();
+      stopSpeakOnlyPlayback();
       if (currentStream) {
         currentStream.mode = "silent";
         currentStream.queue = [];
@@ -1069,7 +1093,12 @@ export default Plugin.define({
       if (!silent) {
         context.ui.toast.show({
           title: "Voice",
-          message: wasDictation ? "Dictation mode OFF" : "Voice mode OFF",
+          message:
+            wasKind === "speak-only"
+              ? "Speak-only mode OFF"
+              : wasKind === "dictation"
+                ? "Dictation mode OFF"
+                : "Voice mode OFF",
           variant: "info",
           duration: 2500,
         });
@@ -1077,7 +1106,7 @@ export default Plugin.define({
     };
 
     const startSoxVad = (sessionID: string, myEpoch: number) => {
-      if (!mode || myEpoch !== epoch) return;
+      if (!mode || modeSpeakOnly || myEpoch !== epoch) return;
       log("vad.sox_start", { sessionID, threshold: VAD_THRESHOLD, stopSec: VAD_STOP });
       const file = join(tmpdir(), `opencode-voice-live-${Date.now()}.wav`);
       const proc = spawn(
@@ -1159,7 +1188,7 @@ export default Plugin.define({
     };
 
     const scheduleListen = (sessionID: string, myEpoch: number, delay = 0) => {
-      if (!mode || myEpoch !== epoch) return;
+      if (!mode || modeSpeakOnly || myEpoch !== epoch) return;
       const until = Date.now() + delay;
       resetIdleVad();
       if (helperProc && helperProc.exitCode === null) {
@@ -1168,7 +1197,7 @@ export default Plugin.define({
       }
       listenGate = null;
       setTimeout(() => {
-        if (!mode || myEpoch !== epoch) return;
+        if (!mode || modeSpeakOnly || myEpoch !== epoch) return;
         if (helperProc && helperProc.exitCode === null) {
           listenGate = { until, sessionID, epoch: myEpoch };
           return;
@@ -1664,9 +1693,131 @@ export default Plugin.define({
       });
     };
 
-    const toggleVoiceMode = async (wantSilent = false) => {
+    const speakOnlySay = async (myEpoch: number, turn: number, text: string): Promise<void> => {
+      if (!mode || !modeSpeakOnly || myEpoch !== epoch || speakOnlyTurn !== turn) return;
+      const tempFile = join(tmpdir(), `opencode-tts-speak-${Date.now()}.wav`);
+      const voice = process.env.KNET_VOICE || "af_heart";
+      const body = JSON.stringify({
+        model: "kokoro",
+        input: text.slice(0, 5000),
+        voice,
+        response_format: "wav",
+      });
+      const ttsStarted = Date.now();
+      log("tts.start", { purpose: "speak-only", chars: text.length, voice, text: clip(text, 300) });
+      try {
+        await curl(
+          [
+            "-sS",
+            "-f",
+            "-X",
+            "POST",
+            `${TTS_URL}/v1/audio/speech`,
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            body,
+            "-o",
+            tempFile,
+          ],
+          60000,
+        );
+        let bytes = 0;
+        try {
+          bytes = statSync(tempFile).size;
+        } catch {}
+        log("tts.done", { purpose: "speak-only", ms: Date.now() - ttsStarted, bytes });
+      } catch (err: any) {
+        log("tts.error", { purpose: "speak-only", ms: Date.now() - ttsStarted, error: String(err?.message || err) }, "error");
+        try {
+          unlinkSync(tempFile);
+        } catch {}
+        if (mode && modeSpeakOnly && myEpoch === epoch && speakOnlyTurn === turn) {
+          context.ui.toast.show({
+            message: `TTS failed: ${err?.message || err}`,
+            variant: "error",
+          });
+        }
+        return;
+      }
+
+      if (!mode || !modeSpeakOnly || myEpoch !== epoch || speakOnlyTurn !== turn) {
+        try {
+          unlinkSync(tempFile);
+        } catch {}
+        return;
+      }
+
+      context.ui.toast.show({
+        title: "Voice",
+        message: "Speaking…",
+        variant: "success",
+        duration: 1500,
+      });
+      const playStarted = Date.now();
+      log("play.start", { purpose: "speak-only", chars: text.length, ttsMs: Date.now() - ttsStarted, text: clip(text, 300) });
+      await new Promise<void>((resolve) => {
+        let done = false;
+        let proc: ReturnType<typeof spawn>;
+        try {
+          proc = spawn("afplay", [tempFile], { stdio: "ignore" });
+        } catch (err: any) {
+          log("play.error", { purpose: "speak-only", error: String(err?.message || err) }, "error");
+          try {
+            unlinkSync(tempFile);
+          } catch {}
+          resolve();
+          return;
+        }
+        const finish = (kind: string, error?: string) => {
+          if (done) return;
+          done = true;
+          if (speakOnlyPlayer === proc) speakOnlyPlayer = null;
+          log("play.end", {
+            purpose: "speak-only",
+            kind,
+            elapsedMs: Date.now() - playStarted,
+            ...(error ? { error } : {}),
+          });
+          try {
+            unlinkSync(tempFile);
+          } catch {}
+          resolve();
+        };
+        speakOnlyPlayer = proc;
+        proc.once("close", () => finish("completed"));
+        proc.once("error", (err) => finish("error", err.message));
+      });
+    };
+
+    const speakOnlySpeakResponse = async (sessionID: string, myEpoch: number, turn: number) => {
+      const started = Date.now();
+      let found: { id: string; text: string } | null = null;
+      for (let attempt = 0; attempt < 16; attempt++) {
+        if (!mode || !modeSpeakOnly || myEpoch !== epoch || speakOnlyTurn !== turn) return;
+        found = await fetchLastAssistant(context, sessionID);
+        if (found && found.id !== lastSpokenId) break;
+        await delay(150);
+      }
+      if (!mode || !modeSpeakOnly || myEpoch !== epoch || speakOnlyTurn !== turn) return;
+      if (!found || found.id === lastSpokenId) {
+        log("speak_only.no_response", { sessionID, ms: Date.now() - started });
+        return;
+      }
+      lastSpokenId = found.id;
+      const text = found.text.trim();
+      log("speak_only.response", { sessionID, ms: Date.now() - started, chars: text.length, text: clip(text, 500) });
+      if (!text) return;
+      for (const chunk of splitFinalAnswer(text)) {
+        if (!mode || !modeSpeakOnly || myEpoch !== epoch || speakOnlyTurn !== turn) return;
+        await speakOnlySay(myEpoch, turn, chunk);
+      }
+      log("speak_only.done", { sessionID, ms: Date.now() - started });
+    };
+
+    const toggleVoiceMode = async (kind: VoiceModeKind) => {
       if (mode) {
-        if (modeSilent === wantSilent) {
+        if (modeKind() === kind) {
           disableMode();
           return;
         }
@@ -1680,24 +1831,47 @@ export default Plugin.define({
         return;
       }
 
+      // For speak-only, snapshot the latest assistant message before enabling
+      // so an immediate typed turn is never mistaken for history.
+      const lastBefore = kind === "speak-only" ? await fetchLastAssistant(context, sessionID) : null;
+
       mode = true;
-      modeSilent = wantSilent;
+      modeSilent = kind === "dictation";
+      modeSpeakOnly = kind === "speak-only";
+      speakOnlySessionID = modeSpeakOnly ? sessionID : null;
+      speakOnlyTurn++;
       epoch++;
       const myEpoch = epoch;
       setModeOn(true);
-      setDictationOn(wantSilent);
-      log("mode.on", { sessionID, epoch: myEpoch, dictation: wantSilent });
+      setDictationOn(modeSilent);
+      setSpeakOnlyOn(modeSpeakOnly);
+      log("mode.on", { sessionID, epoch: myEpoch, mode: kind, dictation: modeSilent });
 
-      // Remember the latest assistant message so we never re-speak history.
-      void fetchLastAssistant(context, sessionID).then((last) => {
-        if (myEpoch === epoch && last) lastSpokenId = last.id;
-      });
+      if (modeSpeakOnly) {
+        if (lastBefore) lastSpokenId = lastBefore.id;
+      } else {
+        // Remember the latest assistant message so we never re-speak history.
+        void fetchLastAssistant(context, sessionID).then((last) => {
+          if (myEpoch === epoch && last) lastSpokenId = last.id;
+        });
+      }
+
+      if (kind === "speak-only") {
+        context.ui.toast.show({
+          title: "Voice",
+          message: "Speak-only mode ON — replies are spoken, mic off (Ctrl+Alt+S to stop)",
+          variant: "success",
+          duration: 3000,
+        });
+        return;
+      }
 
       context.ui.toast.show({
         title: "Voice",
-        message: wantSilent
-          ? "Dictation mode ON — listening, replies stay on screen (Ctrl+Alt+D to stop)"
-          : "Voice mode ON — listening (Ctrl+Alt+V to stop)",
+        message:
+          kind === "dictation"
+            ? "Dictation mode ON — listening, replies stay on screen (Ctrl+Alt+D to stop)"
+            : "Voice mode ON — listening (Ctrl+Alt+V to stop)",
         variant: "success",
         duration: 3000,
       });
@@ -1863,7 +2037,7 @@ export default Plugin.define({
     const onFormCreated = (event: any) => {
       const d = event?.data ?? event;
       const form = d?.form;
-      if (!mode || modeSilent || !form) return;
+      if (!mode || modeSilent || modeSpeakOnly || !form) return;
       if (form.metadata?.kind !== "question") return;
       const sessionID = String(form.sessionID ?? "");
       if (!sessionID) return;
@@ -1922,7 +2096,7 @@ export default Plugin.define({
 
     const streamEligible = (d: any): TurnStream | null => {
       const s = currentStream;
-      if (!mode || modeSilent || !s || s.mode !== "speaking" || s.epoch !== epoch) return null;
+      if (!mode || modeSilent || modeSpeakOnly || !s || s.mode !== "speaking" || s.epoch !== epoch) return null;
       if (d?.sessionID && d.sessionID !== s.sessionID) return null;
       return s;
     };
@@ -1972,6 +2146,25 @@ export default Plugin.define({
 
     const onTurnEnd = (event: any) => {
       const sessionID = event?.data?.sessionID;
+      if (mode && modeSpeakOnly) {
+        if (!sessionID) return;
+        const target = currentSessionID(context) || speakOnlySessionID;
+        if (sessionID !== target) return;
+        const myEpoch = epoch;
+        const turn = ++speakOnlyTurn;
+        stopSpeakOnlyPlayback();
+        log("speak_only.turn_end", { sessionID, eventType: event?.type, turn });
+        void speakOnlySpeakResponse(sessionID, myEpoch, turn).catch((err: any) => {
+          log("speak_only.error", { sessionID, error: String(err?.message || err) }, "error");
+          if (mode && modeSpeakOnly && myEpoch === epoch) {
+            context.ui.toast.show({
+              message: `Voice error: ${err?.message || err}`,
+              variant: "error",
+            });
+          }
+        });
+        return;
+      }
       if (!mode || !awaiting || awaiting.sessionID !== sessionID) return;
       const turn = awaiting;
       awaiting = null;
@@ -2110,7 +2303,7 @@ export default Plugin.define({
           run: async () => {
             if (mode) {
               context.ui.toast.show({
-                message: "Voice mode is active — Ctrl+Alt+V to stop it first",
+                message: `${modeKind() === "speak-only" ? "Speak-only" : modeKind() === "dictation" ? "Dictation" : "Voice"} mode is active — turn it off first`,
                 variant: "info",
               });
               return;
@@ -2158,7 +2351,7 @@ export default Plugin.define({
           palette: true,
           slash: { name: "voice-mode", aliases: ["vm"], arguments: false },
           run: async () => {
-            await toggleVoiceMode(false);
+            await toggleVoiceMode("full");
           },
         },
         {
@@ -2169,7 +2362,18 @@ export default Plugin.define({
           palette: true,
           slash: { name: "voice-dictation", aliases: ["vd", "dictation"], arguments: false },
           run: async () => {
-            await toggleVoiceMode(true);
+            await toggleVoiceMode("dictation");
+          },
+        },
+        {
+          id: "knet.voice.speak-only",
+          title: "Toggle speak-only mode (replies spoken, mic off)",
+          group: "Voice",
+          bind: "ctrl+alt+s",
+          palette: true,
+          slash: { name: "voice-speak", aliases: ["vs", "speak-only"], arguments: false },
+          run: async () => {
+            await toggleVoiceMode("speak-only");
           },
         },
       ],
@@ -2183,9 +2387,11 @@ export default Plugin.define({
           <text fg={modeOn() ? "#5fd75f" : context.theme.text.muted}>
             {" "}
             {modeOn()
-              ? dictationOn()
-                ? "🎙 Dictation ON (Ctrl+Alt+D to stop)"
-                : "🎙 Voice mode ON (Ctrl+Alt+V to stop)"
+              ? speakOnlyOn()
+                ? "🔊 Speak-only ON (Ctrl+Alt+S to stop)"
+                : dictationOn()
+                  ? "🎙 Dictation ON (Ctrl+Alt+D to stop)"
+                  : "🎙 Voice mode ON (Ctrl+Alt+V to stop)"
               : "🎤 Voice (Ctrl+Shift+R)"}
           </text>
         );
