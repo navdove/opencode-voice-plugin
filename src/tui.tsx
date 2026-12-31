@@ -552,8 +552,17 @@ export default Plugin.define({
         cueTimer = null;
         if (!mode || !awaiting || activePlay) return;
         const sound = cueSoundPath();
-        log("cue.blip", { index: cueCount + 1, sound }, "debug");
-        if (sound) {
+        const viaHelper = !!(helperProc && helperProc.exitCode === null);
+        log("cue.blip", { index: cueCount + 1, sound, viaHelper }, "debug");
+        if (sound && viaHelper) {
+          // Play through the AEC helper so echo cancellation removes the cue
+          // from the live mic stream instead of tripping idle VAD.
+          try {
+            helperProc?.stdin?.write(`cue ${sound}\n`);
+          } catch (err: any) {
+            log("cue.error", { error: String(err?.message || err) }, "debug");
+          }
+        } else if (sound) {
           try {
             const proc = spawn("afplay", ["-v", "0.25", sound], { stdio: "ignore" });
             proc.once("error", (err) => log("cue.error", { error: err.message }, "debug"));
@@ -794,7 +803,8 @@ export default Plugin.define({
 
     const processIdleFrame = (frame: Buffer) => {
       if (!mode || modeSpeakOnly || activePlay) return;
-      if (awaiting && !pendingForm) return;
+      // Listening stays armed while a turn is running so new utterances can
+      // steer the busy agent (delivered before its next model call).
       if (!listenGate || listenGate.epoch !== epoch) return;
       if (Date.now() < listenGate.until) return;
       const sid = listenGate.sessionID;
@@ -1246,17 +1256,7 @@ export default Plugin.define({
       }
     };
 
-    const submitUtteranceText = async (sessionID: string, myEpoch: number, text: string) => {
-      recentSpoken = [];
-      stopIdleListening();
-      stopThinkingCue();
-      if (currentStream) {
-        currentStream.mode = "silent";
-        currentStream.done = true;
-        currentStream.queue = [];
-        signalStream(currentStream);
-        currentStream = null;
-      }
+    const armTurnWait = (sessionID: string, myEpoch: number): TurnStream => {
       awaiting = { sessionID, epoch: myEpoch };
       stopResponseTimer();
       responseTimer = setTimeout(() => {
@@ -1292,16 +1292,46 @@ export default Plugin.define({
         wake: null,
       };
       currentStream = stream;
+      return stream;
+    };
+
+    const submitUtteranceText = async (sessionID: string, myEpoch: number, text: string) => {
+      const steer = !!awaiting;
+      recentSpoken = [];
+      stopIdleListening();
+      stopThinkingCue();
+      if (currentStream) {
+        currentStream.mode = "silent";
+        currentStream.done = true;
+        currentStream.queue = [];
+        signalStream(currentStream);
+        currentStream = null;
+      }
+      stopActivePlayback();
+      const stream = armTurnWait(sessionID, myEpoch);
 
       // Submit the transcript as a prompt.
       const submitStarted = Date.now();
-      log("prompt.submit", { sessionID, chars: text.length, text: clip(text, 500) });
+      log("prompt.submit", { sessionID, steer, chars: text.length, text: clip(text, 500) });
       try {
         await sendPrompt(context, sessionID, text);
-        log("prompt.submitted", { sessionID, ms: Date.now() - submitStarted });
+        log("prompt.submitted", { sessionID, steer, ms: Date.now() - submitStarted });
         if (!mode || myEpoch !== epoch || currentStream !== stream) return;
+        let activeStream = stream;
+        if (!awaiting || awaiting.sessionID !== sessionID) {
+          // The previous execution settled while the steer prompt was being
+          // admitted; wait for the run the steer scheduled instead.
+          log("prompt.rearm_after_settle", { sessionID, steer });
+          stream.mode = "silent";
+          stream.done = true;
+          stream.queue = [];
+          signalStream(stream);
+          activeStream = armTurnWait(sessionID, myEpoch);
+        }
         if (!modeSilent) startThinkingCue();
-        void runTurnStream(stream);
+        if (awaiting?.sessionID === sessionID) scheduleListen(sessionID, myEpoch, 200);
+        if (!mode || myEpoch !== epoch || currentStream !== activeStream) return;
+        void runTurnStream(activeStream);
       } catch (err: any) {
         log("prompt.submit_error", { sessionID, ms: Date.now() - submitStarted, error: String(err?.message || err) }, "error");
         if (awaiting?.epoch === myEpoch) awaiting = null;
@@ -1546,6 +1576,8 @@ export default Plugin.define({
       isCancelled?: () => boolean,
     ): Promise<SpeakResult> => {
       stopThinkingCue();
+      // Idle listening pauses during speech; barge-in takes over while playing.
+      stopIdleListening();
       recentSpoken.push(text);
       if (recentSpoken.length > 3) recentSpoken.shift();
       context.ui.toast.show({
@@ -1936,6 +1968,7 @@ export default Plugin.define({
       });
       // The model continues after the tool answer; cue if it takes a while.
       startThinkingCue();
+      if (mode && !modeSpeakOnly) scheduleListen(form.sessionID, form.epoch, 150);
     }
 
     async function askCurrentFormField(form: PendingForm) {

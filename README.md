@@ -97,6 +97,7 @@ List available Kokoro TTS voices.
 - **Speak last response** (`Ctrl+Shift+S`): synthesize and play the last assistant answer.
 - **Persistent voice mode** (`Ctrl+Alt+V`, `/voice-mode` / `/vm`): continuous hands-free listening; sends each utterance as a prompt and speaks only the final answer (reasoning and pre-tool commentary are skipped).
   - **Barge-in**: speak while the answer is playing to interrupt. `ok, go on` / `continue` / `keep going` etc. resume paused playback from the same sample; `repeat` restarts it; `stop`, `pause`, `quiet`, `enough`, `thanks` stop playback silently; anything else becomes a new prompt. Single non-control words (coughs, "mm") don't interrupt.
+  - **Talk while busy**: input stays live while the agent is working; new utterances are sent as steer prompts and delivered before the agent's next model call.
   - **Question forms**: when OpenCode asks a multiple-choice question, the question and numbered options are spoken (`Option 1: …`, `Option 2: …`); answer by number, ordinal, option label, or free text.
   - **Echo handling**: on macOS a small Swift helper uses Apple voice processing (AEC) for mic capture and playback in one voice-processing graph. A rolling echo floor, peak-echo threshold, transcript echo guard, and post-speech cooldown prevent speaker bleed from triggering interruptions.
 - **Dictation mode** (`Ctrl+Alt+D`, `/voice-dictation` / `/vd` / `/dictation`): continuous voice input, replies stay on screen and are not spoken; question forms are left to the TUI.

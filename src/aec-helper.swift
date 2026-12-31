@@ -7,6 +7,7 @@
 //
 // Commands on stdin (one per line):
 //   play <path>   play a 24 kHz mono 16-bit WAV file
+//   cue <path>    play a quiet thinking-cue sound through the same AEC path
 //   pause         pause playback (can be resumed)
 //   resume        resume paused playback from the exact sample
 //   stop          stop playback and discard the rest
@@ -81,10 +82,11 @@ input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { buffer, _ in
     }
 }
 
-func startPlayback(_ path: String) {
+func startPlayback(_ path: String, volume: Float = 1.0) {
     playGeneration += 1
     let gen = playGeneration
     player.stop()
+    player.volume = volume
     playing = false
     paused = false
     currentFile = nil
@@ -204,6 +206,9 @@ stdinHandle.readabilityHandler = { handle in
         } else if line.hasPrefix("play ") {
             let path = String(line.dropFirst(5))
             DispatchQueue.main.async { startPlayback(path) }
+        } else if line.hasPrefix("cue ") {
+            let path = String(line.dropFirst(4))
+            DispatchQueue.main.async { startPlayback(path, volume: 0.25) }
         }
     }
 }
