@@ -597,6 +597,16 @@ export default Plugin.define({
       } catch {}
     };
 
+    // Cancel whatever is currently playing (and tell the helper to drop the rest).
+    const stopActivePlayback = () => {
+      const play = activePlay;
+      if (!play) return;
+      try {
+        helperProc?.stdin?.write("stop\n");
+      } catch {}
+      resolveActivePlay(play, null);
+    };
+
     const resumePausedPlayback = (play: ActivePlay, message?: string) => {
       if (!mode || activePlay !== play || play.phase !== "deciding") return;
       if (!helperProc || helperProc.exitCode !== null) {
@@ -1533,6 +1543,7 @@ export default Plugin.define({
       text: string,
       myEpoch: number,
       purpose: "answer" | "question" = "answer",
+      isCancelled?: () => boolean,
     ): Promise<SpeakResult> => {
       stopThinkingCue();
       recentSpoken.push(text);
@@ -1589,7 +1600,7 @@ export default Plugin.define({
         return { kind: "completed" };
       }
 
-      if (!mode || myEpoch !== epoch) {
+      if (!mode || myEpoch !== epoch || isCancelled?.()) {
         try {
           unlinkSync(tempFile);
         } catch {}
@@ -1607,7 +1618,7 @@ export default Plugin.define({
           variant: "warning",
           duration: 3000,
         });
-        if (!mode || myEpoch !== epoch) {
+        if (!mode || myEpoch !== epoch || isCancelled?.()) {
           try {
             unlinkSync(tempFile);
           } catch {}
@@ -1631,7 +1642,7 @@ export default Plugin.define({
         return { kind: "completed" };
       }
 
-      if (!mode || myEpoch !== epoch) {
+      if (!mode || myEpoch !== epoch || isCancelled?.()) {
         try {
           unlinkSync(tempFile);
         } catch {}
@@ -1948,7 +1959,12 @@ export default Plugin.define({
       });
       stopIdleListening();
       while (mode && form.epoch === epoch && pendingForm === form) {
-        const result = await speakTurnWithBargeIn(speech, form.epoch, "question");
+        const result = await speakTurnWithBargeIn(
+          speech,
+          form.epoch,
+          "question",
+          () => !mode || form.epoch !== epoch || pendingForm !== form,
+        );
         if (!mode || form.epoch !== epoch || pendingForm !== form) return;
         if (result.kind === "barge") {
           await submitFormAnswerText(form, result.text);
@@ -2091,6 +2107,12 @@ export default Plugin.define({
         log("form.settled", { formID: String(id), by: "external_or_event" });
         pendingForm = null;
         stopIdleListening();
+        // The user pressed a TUI button (or otherwise replied outside voice): stop
+        // reading the question aloud right away instead of letting it finish.
+        if (activePlay) {
+          log("form.settled_stop_playback", { purpose: activePlay.purpose });
+          stopActivePlayback();
+        }
       }
     };
 
